@@ -122,6 +122,22 @@ at a known byte offset, or NIL."
     (when best
       (cons best best-offset))))
 
+;;; A string that every match has
+
+(defun required-codes (items)
+  "Return the codes of the longest fixed string in ITEMS, or nil.
+
+ITEMS are the nodes that the pattern matches in sequence."
+  (let ((best '()))
+    (loop while items
+          do (if (char-item-p (first items))
+                 (let ((codes (loop while (and items (char-item-p (first items)))
+                                    collect (second (pop items)))))
+                   (when (> (length codes) (length best))
+                     (setf best codes)))
+                 (pop items)))
+    best))
+
 ;;; Teddy multi-literal prefilter for :alt
 
 (defun unwrap-top-alt (ast)
@@ -435,12 +451,26 @@ disjoint from CS (e.g. [a-z]+=[0-9]+). Returns a :lead-cs-literal prefilter or N
         (re-fastmap-non-ascii regexp) (and others t)
         (re-can-be-null regexp) (and nullable t)))
 
+(defun required-prefilter (regexp)
+  "Return a prefilter for a string that every match of REGEXP has, or nil.
+
+It is nil also where the prefilter of REGEXP already looks for a string."
+  (unless (member (pf-kind (re-prefilter regexp))
+                  '(:literal :teddy :lead-cs-literal))
+    (let ((codes (required-codes (ast-flat-items (re-ast regexp))))
+          (case-fold (re-case-fold regexp)))
+      (and codes
+           (literal-kind-prefilter
+            (cons (make-literal codes case-fold (re-utf8 regexp)) 0)
+            case-fold)))))
+
 (defun analyze-regexp (regexp)
   "Compute the fastmap and SIMD prefilter for REGEXP."
   (multiple-value-bind (set others nullable)
       (first-set (re-ast regexp) (re-case-fold regexp) (re-utf8 regexp))
     (set-fastmap regexp set others nullable)
-    (setf (re-prefilter regexp) (make-prefilter regexp set others nullable))
+    (setf (re-prefilter regexp) (make-prefilter regexp set others nullable)
+          (re-required regexp) (required-prefilter regexp))
     regexp))
 
 ;;; Direct ASCII [charset]+ run descriptor (VM bypass for subst.cl)

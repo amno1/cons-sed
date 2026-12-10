@@ -707,6 +707,25 @@ Returns the exclusive match end position, or -1."
         ((< code 128) (logbitp (- code 64) hi))
         (t others)))
 
+(defconstant +required-least+ 256
+  "The length of a search below which a required string is not looked for.")
+
+(defun required-missing-p (regexp sap low stop)
+  "True if the string every match of REGEXP has is not in SAP[LOW..STOP)."
+  (declare (type compiled-regexp regexp)
+           (type sb-sys:system-area-pointer sap)
+           (type fixnum low stop))
+  (let ((required (re-required regexp)))
+    (and required
+         (>= (- stop low) +required-least+)
+         (let* ((literal (the ub8-vector (pf-lit required)))
+                (to (- (1+ stop) (length literal))))
+           (or (>= low to)
+               (< (simd-find-literal-sap-forward
+                   sap low to literal (pf-rare-a required)
+                   (pf-rare-b required) (pf-case-fold required))
+                  0))))))
+
 (defun search-sap (regexp sap start limit beg end stop registers)
   "Search SAP for REGEXP starting at START up to LIMIT (inclusive/exclusive as
 with regexp-search: FORWARD when START <= LIMIT). Returns match start or NIL."
@@ -715,6 +734,8 @@ with regexp-search: FORWARD when START <= LIMIT). Returns match start or NIL."
            (type fixnum start limit beg end stop)
            (type fixnum-vector registers)
            (optimize (speed 3) (safety 0)))
+  (when (required-missing-p regexp sap (min start limit) stop)
+    (return-from search-sap nil))
   (let* ((pf (re-prefilter regexp))
          (kind (pf-kind pf))
          (forward (<= start limit))

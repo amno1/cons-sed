@@ -268,6 +268,8 @@ number of extra words of an opcode."
   (consts (vector) :type simple-vector)
   (group-count 0 :type fixnum)
   (counter-count 0 :type fixnum)
+  ;; a :literal prefilter for a string that is somewhere in every match, or nil
+  (required nil :type (or null re-prefilter))
   (fastmap-lo 0 :type (unsigned-byte 64))
   (fastmap-hi 0 :type (unsigned-byte 64))
   (fastmap-non-ascii t :type boolean)
