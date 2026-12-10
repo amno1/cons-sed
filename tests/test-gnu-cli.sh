@@ -1,0 +1,241 @@
+#!/bin/bash
+# tests/test-gnu-cli.sh -- CLI parity harness for sed against GNU sed.
+#
+#   BIN=/dir/with/our/binaries tests/test-gnu-cli.sh
+
+BIN=${BIN:-$(cd "$(dirname "$0")/../../bin" && pwd)}
+GNU_BIN=${GNU_BIN:-}
+
+dir=$(mktemp -d)
+trap 'rm -rf "$dir"' EXIT
+cd "$dir"
+
+printf 'alpha beta\ngamma delta\n123 foo45bar baz\n\nlast line\n' > sample.txt
+printf 'row1\npartA\0row2\npartB\0' > nul.bin
+printf 'café Café CAFÉ naïve\n' > utf8.txt
+printf 'INC_LINE_1\nINC_LINE_2\n' > inc.txt
+: > empty
+
+pass=0
+fail=0
+
+nofooter() { LC_ALL=C sed '/^GNU sed home page:/,$d' | LC_ALL=C sed '/^Report bugs /,$d' | LC_ALL=C sed '${/^$/d}'; }
+gnu() { "${GNU_BIN:+$GNU_BIN/}sed" "$@" | nofooter; return "${PIPESTATUS[0]}"; }
+
+check() {   # check LOCALE STDIN-FILE ARGS...
+  local loc=$1 in=$2; shift 2
+  LC_ALL=$loc gnu "$@" < "$in" > g.out 2> g.err; local gr=$?
+  (LC_ALL=$loc exec -a "sed" "$BIN/sed" "$@") < "$in" 2> l.err | nofooter > l.out
+  local lr=${PIPESTATUS[0]}
+  if cmp -s g.out l.out && cmp -s g.err l.err && [ "$gr" = "$lr" ]; then
+    pass=$((pass + 1))
+  else
+    fail=$((fail + 1))
+    echo "DIFF [$loc]: $* < $in  (rc gnu=$gr ours=$lr)"
+    diff <(cat g.err; head -c 200 g.out | od -c | head -3) \
+         <(cat l.err; head -c 200 l.out | od -c | head -3) | head -6 | sed 's/^/    /'
+  fi
+}
+
+check_args() {  # check_args LOCALE ARGS...
+  local loc=$1; shift
+  LC_ALL=$loc gnu "$@" > g.out 2> g.err; local gr=$?
+  (LC_ALL=$loc exec -a "sed" "$BIN/sed" "$@") 2> l.err | nofooter > l.out
+  local lr=${PIPESTATUS[0]}
+  if cmp -s g.out l.out && cmp -s g.err l.err && [ "$gr" = "$lr" ]; then
+    pass=$((pass + 1))
+  else
+    fail=$((fail + 1))
+    echo "DIFF [$loc args]: $*  (rc gnu=$gr ours=$lr)"
+  fi
+}
+
+check_err() {  # check_err LOCALE STDIN-FILE ARGS...
+  local loc=$1 in=$2; shift 2
+  LC_ALL=$loc gnu "$@" < "$in" > g.out 2> g.err; local gr=$?
+  (LC_ALL=$loc exec -a "sed" "$BIN/sed" "$@") < "$in" 2> l.err | nofooter > l.out
+  local lr=${PIPESTATUS[0]}
+  sed -i -E 's/^sed: -e expression #[0-9]+, char [0-9]+: /sed: /' g.err
+  if cmp -s g.out l.out && cmp -s g.err l.err && [ "$gr" = "$lr" ]; then
+    pass=$((pass + 1))
+  else
+    fail=$((fail + 1))
+    echo "DIFF [$loc err]: $* < $in  (rc gnu=$gr ours=$lr)"
+    diff -u g.err l.err | head -6
+  fi
+}
+
+# --- Basic, help & option forms ---
+check C sample.txt 's/alpha/OMEGA/g'
+check C empty 'p'
+check C sample.txt --help
+check C sample.txt -n '1,2p'
+check C sample.txt -n '$p'
+check C sample.txt -E 's/(foo|bar)+/X/g'
+check C sample.txt -r 's/[0-9]+/NUM/g'
+check C sample.txt --posix -e 's/[0-9][0-9]*/NUM/'
+printf 's/alpha/A/\ns/delta/D/\n' > prog.sed
+check C sample.txt -f prog.sed
+check C sample.txt -u 's/beta/BETA/'
+
+# --- s/// variants, brackets, s///Ng, charset-run, backrefs ---
+check C sample.txt 's/a/XY/gI'
+check C sample.txt 's/a/X/2g'
+check C sample.txt 's/a/X/2'
+check C sample.txt -E 's/[a-z]+/Z/g'
+check C sample.txt -E 's/[[:digit:]]+/N/g'
+check C sample.txt 's/[^ ]+/W/g'
+check C sample.txt -E 's/([a-z]+) ([a-z]+)/\2:\1/'
+printf 'a]b/c\n' > br.txt
+check C br.txt 's/[]/]/X/g'
+check C br.txt 's/[^]/]/X/g'
+
+# --- Addresses, ranges, hold space, branching, r/w/l, y/// ---
+check C sample.txt '2,4s/a/A/g'
+check C sample.txt '4,2s/a/A/g'
+check C sample.txt '1~2p'
+check C sample.txt '/gamma/,+1d'
+check C sample.txt '1{h;d};2{G}'
+check C sample.txt '$!N;P;D'
+check C sample.txt -n 'l 20'
+check C sample.txt 'y/abcdefghijklmnopqrstuvwxyz/ABCDEFGHIJKLMNOPQRSTUVWXYZ/'
+check C sample.txt '/foo/d'
+check C sample.txt '/foo/!d'
+check C sample.txt -n '/foo/p'
+check C sample.txt "1r $dir/inc.txt"
+
+# --- -z NUL delimiter & UTF-8 vs C locale ---
+check C nul.bin -z 's/1\npart/ONE:/g'
+check C nul.bin -z -n '/partB/p'
+check C utf8.txt 's/café/X/gI'
+check en_US.UTF-8 utf8.txt 's/café/X/gI'
+check C utf8.txt -E 's/\w+/W/g'
+check en_US.UTF-8 utf8.txt -E 's/\w+/W/g'
+check en_US.UTF-8 utf8.txt 'y/éï/ei/'
+
+# --- P trailing-delimiter edge case ---
+printf 'abc' > no_nl.txt
+check C no_nl.txt -n 'P'
+
+# --- Multi-file -s vs continuous (including empty first file) ---
+printf 'f1a\nf1b\n' > f1.txt
+printf 'f2a\nf2b\n' > f2.txt
+check_args C -n '$p' f1.txt f2.txt
+check_args C -n '$p' empty f2.txt
+check_args C -s -n '$p' f1.txt f2.txt
+
+# --- In-place (-i on 0444 read-only file, -i.bak, symlink replacement) ---
+printf 'hello alpha\n' > ro1.txt
+printf 'hello alpha\n' > ro2.txt
+chmod 0444 ro1.txt ro2.txt
+"$BIN/sed" -i 's/alpha/OMEGA/g' ro1.txt
+/usr/bin/sed -i 's/alpha/OMEGA/g' ro2.txt
+if cmp -s ro1.txt ro2.txt; then
+  pass=$((pass + 1))
+else
+  fail=$((fail + 1))
+  echo "DIFF [-i 0444 read-only]"
+fi
+cp sample.txt ip1.txt
+cp sample.txt ip2.txt
+"$BIN/sed" -i.bak 's/alpha/BETA/g' ip1.txt
+/usr/bin/sed -i.bak 's/alpha/BETA/g' ip2.txt
+if cmp -s ip1.txt ip2.txt && cmp -s ip1.txt.bak ip2.txt.bak; then
+  pass=$((pass + 1))
+else
+  fail=$((fail + 1))
+  echo "DIFF [-i.bak]"
+fi
+
+# --follow-symlinks vs default symlink replacement (with zero hits too)
+printf 'orig\n' > target1.txt
+printf 'orig\n' > target2.txt
+ln -s target1.txt sym1.txt
+ln -s target2.txt sym2.txt
+"$BIN/sed" -i 's/NOHIT/X/' sym1.txt
+/usr/bin/sed -i 's/NOHIT/X/' sym2.txt
+if [ ! -L sym1.txt ] && [ ! -L sym2.txt ] && cmp -s sym1.txt sym2.txt; then
+  pass=$((pass + 1))
+else
+  fail=$((fail + 1))
+  echo "DIFF [-i symlink replace]"
+fi
+
+# GNU extensions: case escapes, 0,/re/, /M, F, v, e, s///e
+check C sample.txt 's/\(alpha\) \(beta\)/\U\1 \L\2/'
+check C sample.txt 's/[a-z]\+/\u&/g'
+check C sample.txt 's/ALPHA/\L\u&/I'
+check C sample.txt 's/alpha/\Uomega\E!/g'
+check C sample.txt '0,/alpha/s/alpha/FIRST/'
+check C sample.txt 'N;s/^/> /g'
+check C sample.txt 'N;s/^/> /gm'
+check C sample.txt '1F'
+check C sample.txt '0~2F'
+check C sample.txt -n '1p;$p'
+check C sample.txt '$!d'
+check C sample.txt '$!s/a/b/g'
+check C sample.txt '3q'
+check C sample.txt '/gamma/q'
+check C sample.txt '/gamma/Q'
+check C sample.txt -n '2~2p'
+printf 'single\n' > oneline.txt
+check C oneline.txt -n '1p;$p'
+check C oneline.txt '$!d'
+check C oneline.txt '$!s/single/NO/'
+check C sample.txt 'v 4.0; s/alpha/ALPHA/'
+check_err C sample.txt 'v 99.0'
+check C sample.txt '1e echo hi'
+check C sample.txt '1s/.*/echo replaced/e'
+check_err C sample.txt --sandbox '1e echo hi'
+check_err C sample.txt --posix '0,/alpha/p'
+
+check_w() {
+  local extra=$1 expr=$2
+  # shellcheck disable=SC2086
+  "$BIN/sed" $extra "$expr w_ours.out" sample.txt > o1 2> e1; rc1=$?
+  # shellcheck disable=SC2086
+  /usr/bin/sed $extra "$expr w_gnu.out" sample.txt > o2 2> e2; rc2=$?
+  if [ "$rc1" = "$rc2" ] && cmp -s o1 o2 && cmp -s w_ours.out w_gnu.out; then
+    pass=$((pass + 1))
+  else
+    fail=$((fail + 1))
+    echo "DIFF [w $extra '$expr']: rc=($rc1 vs $rc2)"
+  fi
+}
+check_w ""   "/gamma/w"
+check_w "-n" "/gamma/w"
+check_w ""   "/NEVERMATCH/w"
+check_w ""   "s/alpha/X/w"
+check_w "-n" "s/alpha/X/pw"
+check_w "-n" "s/alpha/X/w"
+
+check C sample.txt '/beta/,/delta/s/a/A/g'
+check C sample.txt '/beta/,/delta/!s/a/A/'
+check C sample.txt '/beta/,/delta/d'
+check C sample.txt -n '/beta/,/delta/p'
+check C sample.txt -s '/beta/,/delta/s/a/A/' sample.txt
+check C sample.txt -s '$!N;P;D' sample.txt sample.txt sample.txt
+check C sample.txt -n '1,2p'
+check C sample.txt '2q 42'
+check C sample.txt '99q 42'
+check C sample.txt -n '99q 42'
+check C sample.txt '1d;$d'
+check C sample.txt '1,2d;$d'
+check C sample.txt '1d'
+check C sample.txt '$d'
+check C oneline.txt '1d;$d'
+check C sample.txt 's/[a-z]*a$/END/'
+check C sample.txt -E 's/[a-z]*a$/END/'
+check en_US.UTF-8 sample.txt 's/[a-z]*a$/END/'
+check en_US.UTF-8 utf8.txt 's/[a-z]*a$/END/'
+check C sample.txt '0~1F'
+check C sample.txt -n '0~2F'
+
+out=$("$BIN/sed" --version); rc=$?
+[ "$rc" = 0 ] && [[ "$out" == sed* ]] && pass=$((pass + 1)) || {
+  fail=$((fail + 1))
+  echo "DIFF: sed --version: rc=$rc '$out'"
+}
+
+echo "$pass checks passed, $fail failed"
+[ "$fail" = 0 ]

@@ -1,0 +1,584 @@
+;;; driver.cl
+;;; Copyright (C) 2026  Arthur Miller
+
+;;; This program is free software; you can redistribute it and/or modify
+;;; it under the terms of the GNU General Public License as published by
+;;; the Free Software Foundation, either version 3 of the License, or
+;;; (at your option) any later version.
+;;;
+;;; This program is distributed in the hope that it will be useful,
+;;; but WITHOUT ANY WARRANTY; without even the implied warranty of
+;;; MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+;;; GNU General Public License for more details.
+;;;
+;;; You should have received a copy of the GNU General Public License
+;;; along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+;;; Commentary:
+
+;;; CLI execution driver for sed:
+;;;   - Zero-copy mmap + parallel line-chunked processing for regular files.
+;;;   - Check-only pre-pass and equal-length direct patch for -i in-place edits.
+;;;   - Atomic temp-file write + backup suffix expansion for general -i edits.
+;;;   - Streaming read(2) fallback for pipes / standard input.
+
+;;; Code:
+
+(in-package :sed)
+
+(declaim (optimize (speed 3) (safety 1)))
+
+(defun %resolve-in-place-target (path follow-symlinks)
+  "Resolve symlink chain when FOLLOW-SYMLINKS is true; otherwise return PATH."
+  (if (not follow-symlinks)
+      path
+      (let ((cur path))
+        (dotimes (hop 40 cur)
+          (declare (ignorable hop))
+          (unless (with-file-status (st cur nil)
+                    (= (logand (st-mode st) +s-ifmt+) +s-iflnk+))
+            (return-from %resolve-in-place-target cur))
+          (multiple-value-bind (target err) (readlink-string cur)
+            (declare (ignore err))
+            (unless target
+              (return-from %resolve-in-place-target cur))
+            (setf cur
+                  (if (and (plusp (length target)) (char= (char target 0) #\/))
+                      target
+                      (let ((slash (position #\/ cur :from-end t)))
+                        (if slash
+                            (concatenate 'string (subseq cur 0 (1+ slash)) target)
+                            target)))))))))
+
+(defun %backup-name (path suffix)
+  "Compute GNU sed -i backup filename from PATH and SUFFIX (expanding `*')."
+  (if (find #\* suffix)
+      (with-output-to-string (out)
+        (loop for ch across suffix
+              do (if (char= ch #\*)
+                     (write-string path out)
+                     (write-char ch out))))
+      (concatenate 'string path suffix)))
+
+(defun %make-temp-path (target)
+  "Create a unique sibling temp file for TARGET; returns (VALUES PATH FD ERRNO)."
+  ;; Temp path formatting & syscalls.
+  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (let ((pid (sb-posix:getpid)))
+    (loop for attempt of-type fixnum from 0 below 100
+          for candidate = (format nil "~a.sed~d.~d" target pid attempt)
+          do (handler-case
+                 (let ((fd (sb-posix:open candidate
+                                          (logior sb-posix:o-wronly
+                                                  sb-posix:o-creat
+                                                  sb-posix:o-excl)
+                                          #o600)))
+                   (return-from %make-temp-path (values candidate fd nil)))
+               (sb-posix:syscall-error (e)
+                 (let ((errno (sb-posix:syscall-errno e)))
+                   (unless (= errno sb-posix:eexist)
+                     (return-from %make-temp-path (values nil -1 errno))))))))
+  (values nil -1 sb-posix:eexist))
+
+(defconstant +o-nofollow+ #+linux sb-posix:o-nofollow #-linux 0)
+(defconstant +small-in-place-init+ (* 16 1024))
+(defconstant +small-in-place-max+ (* 128 1024)
+  "Files up to this size use a single read(2) into a per-worker buffer instead
+of mmap/munmap in -i mode.")
+
+(declaim (inline %st-nlink))
+(defun %st-nlink (status)
+  (declare (type sb-sys:system-area-pointer status))
+  #+x86-64 (sb-sys:sap-ref-64 status 16)
+  #-x86-64 (sb-sys:sap-ref-32 status 20))
+
+(defun %read-exact-fd (fd buf size)
+  "Read exactly SIZE bytes from FD into UB8-VECTOR BUF, retrying EINTR.
+Returns T on full read, NIL on short read or error."
+  (declare (type fixnum fd size)
+           (type (simple-array (unsigned-byte 8) (*)) buf)
+           (optimize (speed 3) (safety 0)))
+  (sb-sys:with-pinned-objects (buf)
+    (let ((sap (sb-sys:vector-sap buf))
+          (done 0))
+      (declare (type fixnum done))
+      (loop while (< done size)
+            do (let ((n (%read fd (sb-sys:sap+ sap done) (- size done))))
+                 (declare (type fixnum n))
+                 (cond ((> n 0) (incf done n))
+                       ((= n 0) (return-from %read-exact-fd nil))
+                       ((/= (errno) sb-posix:eintr)
+                        (return-from %read-exact-fd nil)))))
+      t)))
+
+(defun %try-fast-in-place-small-fd (spec target fd size patch-p small-state)
+  "Read SIZE bytes from already-open FD into a reusable buffer, check for
+matches, and overwrite directly only on matching equal-length files."
+  (declare (type fixnum fd size)
+           (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (let ((buf (if small-state
+                 (let ((b (the (simple-array (unsigned-byte 8) (*)) (car small-state))))
+                   (if (>= (length b) size)
+                       b
+                       (setf (car small-state)
+                             (make-array (max size (ash (length b) 1))
+                                         :element-type '(unsigned-byte 8)))))
+                 (make-array (max 1 size) :element-type '(unsigned-byte 8))))
+        (read-ok nil))
+    (unwind-protect
+         (setf read-ok (%read-exact-fd fd buf size))
+      (%close fd))
+    (unless read-ok
+      (return-from %try-fast-in-place-small-fd :fallback))
+    (let ((regs (if small-state
+                    (cdr small-state)
+                    (make-regexp-registers (sspec-regexp spec)))))
+      (sb-sys:with-pinned-objects (buf)
+        (let ((sap (sb-sys:vector-sap buf)))
+          (unless (sed-subst-check-chunk spec sap 0 size regs)
+            (return-from %try-fast-in-place-small-fd :done))
+          (unless patch-p
+            (return-from %try-fast-in-place-small-fd :fallback))
+          (sed-patch-in-place-chunk spec sap 0 size)
+          (let ((wfd (%open target (logior sb-posix:o-wronly +o-nofollow+) 0)))
+            (declare (type fixnum wfd))
+            (when (< wfd 0)
+              (let ((err (errno)))
+                (if (or (= err sb-posix:eacces)
+                        (= err sb-posix:erofs)
+                        (= err sb-posix:eloop))
+                    (return-from %try-fast-in-place-small-fd :fallback)
+                    (progn
+                      (diag-errno err "couldn't open file ~a" (quote-name target))
+                      (return-from %try-fast-in-place-small-fd :error)))))
+            (unwind-protect
+                 (let ((werr (full-write wfd sap size)))
+                   (when werr
+                     (diag-errno werr "write error")
+                     (return-from %try-fast-in-place-small-fd :error)))
+              (%close wfd))
+            :done))))))
+
+(defun %try-fast-in-place (program target threads &optional small-state)
+  "Zero-lstat fast path for -i: O_NOFOLLOW open + stack %fstat; <=128 KiB
+files use read(2), larger files use mmap check-only or direct equal-length patch."
+  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (let ((spec (sed-program-fast-subst program)))
+    (unless spec
+      (return-from %try-fast-in-place :fallback))
+    (let ((fd (%open target (logior sb-posix:o-rdonly +o-nofollow+) 0)))
+      (declare (type fixnum fd))
+      (when (< fd 0)
+        (let ((err (errno)))
+          (when (= err sb-posix:eloop)
+            (return-from %try-fast-in-place :fallback))
+          (diag-errno err "couldn't open file ~a" (quote-name target))
+          (return-from %try-fast-in-place :error)))
+      (let ((regular-single-p nil)
+            (size 0))
+        (declare (type fixnum size))
+        (sb-alien:with-alien ((st-buf (array sb-alien:unsigned-char 256)))
+          (let ((st-sap (sb-alien:alien-sap st-buf)))
+            (when (zerop (%fstat fd st-sap))
+              (when (and (= (logand (st-mode st-sap) +s-ifmt+) +s-ifreg+)
+                         (= (%st-nlink st-sap) 1))
+                (setf regular-single-p t
+                      size (st-size st-sap))))))
+        (unless regular-single-p
+          (%close fd)
+          (return-from %try-fast-in-place :fallback))
+        (when (zerop size)
+          (%close fd)
+          (return-from %try-fast-in-place :done))
+        (let ((patch-p (sed-patch-in-place-p spec)))
+          (when (<= size +small-in-place-max+)
+            ;; Transfers ownership of FD to %try-fast-in-place-small-fd.
+            (return-from %try-fast-in-place
+              (%try-fast-in-place-small-fd spec target fd size patch-p small-state)))
+          ;; Large regular file (> 128 KiB): mmap check-only or MAP_SHARED patch.
+          (when patch-p
+            (%close fd)
+            (setf fd (%open target (logior sb-posix:o-rdwr +o-nofollow+) 0))
+            (when (< fd 0)
+              (let ((err (errno)))
+                (if (or (= err sb-posix:eacces)
+                        (= err sb-posix:erofs)
+                        (= err sb-posix:eloop))
+                    (return-from %try-fast-in-place :fallback)
+                    (progn
+                      (diag-errno err "couldn't open file ~a" (quote-name target))
+                      (return-from %try-fast-in-place :error))))))
+          (unwind-protect
+               (let* ((prot (if patch-p
+                                (logior sb-posix:prot-read sb-posix:prot-write)
+                                sb-posix:prot-read))
+                      (mflags (if patch-p sb-posix:map-shared sb-posix:map-private))
+                      (sap (handler-case (sb-posix:mmap (null-sap) size prot mflags fd 0)
+                             (sb-posix:syscall-error () nil))))
+                 (unless sap
+                   (return-from %try-fast-in-place :fallback))
+                 (unwind-protect
+                      (let* ((workers (max 1 threads))
+                             (chunks (compute-line-chunks
+                                      sap size workers
+                                      (sed-program-line-delim program)))
+                             (nchunks (length chunks))
+                             (run-workers (min nchunks workers)))
+                        (if patch-p
+                            (progn
+                              (if (or (= nchunks 1) (= run-workers 1))
+                                  (loop for i below nchunks
+                                        for r = (svref chunks i)
+                                        do (sed-patch-in-place-chunk
+                                            spec sap (car r) (cdr r)))
+                                  (run-parallel
+                                   run-workers
+                                   (lambda (tid actual buf-sap)
+                                     (declare (ignore buf-sap))
+                                     (loop for i of-type fixnum from tid below nchunks by actual
+                                           for r = (svref chunks i)
+                                           do (sed-patch-in-place-chunk
+                                               spec sap (car r) (cdr r))))))
+                              :done)
+                            (let ((any-hit nil))
+                              (if (or (= nchunks 1) (= run-workers 1))
+                                  (let ((regs (if small-state
+                                                  (cdr small-state)
+                                                  (make-regexp-registers
+                                                   (sspec-regexp spec)))))
+                                    (dotimes (i nchunks)
+                                      (let ((r (svref chunks i)))
+                                        (when (sed-subst-check-chunk
+                                               spec sap (car r) (cdr r) regs)
+                                          (setf any-hit t)
+                                          (return)))))
+                                  (let ((hit-flag (make-array 1 :element-type '(unsigned-byte 8)
+                                                                :initial-element 0)))
+                                    (run-parallel
+                                     run-workers
+                                     (lambda (tid actual buf-sap)
+                                       (declare (ignore buf-sap))
+                                       (let ((regs (make-regexp-registers
+                                                    (sspec-regexp spec))))
+                                         (loop while (zerop (aref hit-flag 0))
+                                               for i of-type fixnum from tid below nchunks by actual
+                                               for r = (svref chunks i)
+                                               when (sed-subst-check-chunk
+                                                     spec sap (car r) (cdr r) regs)
+                                                 do (setf (aref hit-flag 0) 1)
+                                                    (return)))))
+                                    (setf any-hit (plusp (aref hit-flag 0)))))
+                              (if any-hit :fallback :done))))
+                   (ignore-errors (sb-posix:munmap sap size))))
+            (%close fd)))))))
+
+(defun %process-in-place-file (program path suffix follow-symlinks threads
+                               &optional small-state)
+  "Edit PATH in-place with optional backup SUFFIX. Returns exit status (0 or 4)."
+  ;; Syscalls and path manipulations.
+  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (let ((target (%resolve-in-place-target path follow-symlinks)))
+    (when (null suffix)
+      (case (%try-fast-in-place program target threads small-state)
+        (:done (return-from %process-in-place-file 0))
+        (:error (return-from %process-in-place-file +exit-fatal+))))
+    (let ((in-fd (handler-case (sb-posix:open target sb-posix:o-rdonly)
+                   (sb-posix:syscall-error (e)
+                     (diag-errno (sb-posix:syscall-errno e)
+                                 "couldn't open file ~a" (quote-name target))
+                     (return-from %process-in-place-file +exit-fatal+)))))
+      (let ((mode #o644)
+            (tmp-path nil)
+            (tmp-fd -1)
+            (renamed-p nil)
+            (status 0))
+        (unwind-protect
+             (progn
+               (with-fd-status (st in-fd)
+                 (setf mode (logand (st-mode st) #o7777)))
+               (multiple-value-bind (tp tfd terr) (%make-temp-path target)
+                 (when terr
+                   (diag-errno terr "couldn't open temporary file ~a" (quote-name target))
+                   (return-from %process-in-place-file +exit-fatal+))
+                 (setf tmp-path tp tmp-fd tfd))
+               (multiple-value-bind (rc kind err)
+                   (process-fd-mmap-or-read program in-fd tmp-fd
+                                            :threads threads
+                                            :filename path)
+                 (when kind
+                   (diag-errno err "~a" (if (eq kind :write) "write error" target))
+                   (return-from %process-in-place-file +exit-fatal+))
+                 (setf status rc))
+               (ignore-errors (sb-posix:fchmod tmp-fd mode))
+               (ignore-errors (sb-posix:close tmp-fd))
+               (setf tmp-fd -1)
+               (when suffix
+                 (let ((bak (%backup-name target suffix)))
+                   (handler-case (sb-posix:rename target bak)
+                     (sb-posix:syscall-error (e)
+                       (diag-errno (sb-posix:syscall-errno e)
+                                   "cannot rename ~a to ~a"
+                                   (quote-name target) (quote-name bak))
+                       (return-from %process-in-place-file +exit-fatal+)))))
+               (handler-case (progn
+                               (sb-posix:rename tmp-path target)
+                               (setf renamed-p t))
+                 (sb-posix:syscall-error (e)
+                   (diag-errno (sb-posix:syscall-errno e)
+                               "cannot rename ~a to ~a"
+                               (quote-name tmp-path) (quote-name target))
+                   (return-from %process-in-place-file +exit-fatal+))))
+          (ignore-errors (sb-posix:close in-fd))
+          (when (>= tmp-fd 0)
+            (ignore-errors (sb-posix:close tmp-fd)))
+          (when (and tmp-path (not renamed-p))
+            (ignore-errors (sb-posix:unlink tmp-path))))
+        status))))
+
+(defun %process-stream-file (program path out-fd threads
+                             &key state (last-file-p t) unbuffered)
+  "Process a single streaming file PATH (or \"-\" for stdin) to OUT-FD."
+  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (let* ((stdin-p (string= path "-"))
+         (in-fd (if stdin-p
+                    0
+                    (handler-case (sb-posix:open path sb-posix:o-rdonly)
+                      (sb-posix:syscall-error (e)
+                        (diag-errno (sb-posix:syscall-errno e)
+                                    "can't read ~a" (quote-name path))
+                        (return-from %process-stream-file +exit-bad-input+))))))
+    (unwind-protect
+         (multiple-value-bind (rc kind err)
+             (process-fd-mmap-or-read program in-fd out-fd
+                                      :threads threads
+                                      :state state
+                                      :last-file-p last-file-p
+                                      :unbuffered unbuffered
+                                      :filename path)
+           (when kind
+             (diag-errno err "~a" (if (eq kind :write) "write error" path)))
+           rc)
+      (unless stdin-p
+        (ignore-errors (sb-posix:close in-fd))))))
+
+(defun %decode-cli-scripts (scripts utf8)
+  "Convert raw OS argv :expr bytes to UTF-8 strings when UTF8 locale is active."
+  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (if (not utf8)
+      scripts
+      (loop for (kind . val) in scripts
+            collect (cons kind
+                          (if (and (eq kind :expr)
+                                   (every (lambda (ch) (< (char-code ch) 256)) val))
+                              (handler-case
+                                  (sb-ext:octets-to-string (string-bytes val)
+                                                           :external-format :utf-8)
+                                (error () val))
+                              val)))))
+
+(defun %run-in-place-parallel (program files suffix follow threads)
+  "Process multiple -i files in parallel, capped at 8 workers with lazy 16 KiB buffers."
+  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (let* ((vec (coerce files 'simple-vector))
+         (nfiles (length vec))
+         (statuses (make-array nfiles :element-type 'fixnum :initial-element 0))
+         (workers (min nfiles 8 (max 1 threads)))
+         (per-file-threads (if (>= nfiles workers) 1 workers))
+         (fast-spec (sed-program-fast-subst program)))
+    (run-parallel
+     workers
+     (lambda (tid actual buf-sap)
+       (declare (ignore buf-sap))
+       (let ((local-prog (clone-sed-program program))
+             (small-state (when (and (null suffix) fast-spec)
+                            (cons (make-array +small-in-place-init+
+                                              :element-type '(unsigned-byte 8))
+                                  (make-regexp-registers (sspec-regexp fast-spec))))))
+         (loop for i of-type fixnum from tid below nfiles by actual
+               do (setf (aref statuses i)
+                        (%process-in-place-file local-prog (svref vec i)
+                                                suffix follow per-file-threads
+                                                small-state))))))
+    (let ((rc 0))
+      (dotimes (i nfiles rc)
+        (let ((s (aref statuses i)))
+          (cond ((= s +exit-fatal+) (return-from %run-in-place-parallel +exit-fatal+))
+                ((and (zerop rc) (not (zerop s))) (setf rc s))))))))
+
+#+linux
+(locally (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (sb-alien:define-alien-routine ("memfd_create" %memfd-create) sb-alien:int
+    (name sb-alien:c-string)
+    (flags sb-alien:unsigned-int)))
+
+(defun %open-staging-fd ()
+  "Create an unlinked temporary/memory fd for ordered parallel -s output."
+  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
+  #+linux
+  (let ((fd (%memfd-create "sed-stage" 0)))
+    (declare (type fixnum fd))
+    (when (>= fd 0)
+      (return-from %open-staging-fd fd)))
+  (let ((pid (sb-posix:getpid)))
+    (loop for attempt of-type fixnum from 0 below 100
+          for path = (format nil "/tmp/.sed-stage-~d-~d" pid attempt)
+          do (handler-case
+                 (let ((fd (sb-posix:open path
+                                          (logior sb-posix:o-rdwr
+                                                  sb-posix:o-creat
+                                                  sb-posix:o-excl)
+                                          #o600)))
+                   (ignore-errors (sb-posix:unlink path))
+                   (return-from %open-staging-fd fd))
+               (sb-posix:syscall-error () nil)))
+    -1))
+
+(defun %copy-staging-fd (src-fd out-fd)
+  "Copy all written bytes from staged SRC-FD (via pread from offset 0) to OUT-FD.
+Returns NIL on success or ERRNO."
+  (declare (type fixnum src-fd out-fd)
+           (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (let ((buf (make-array (* 256 1024) :element-type '(unsigned-byte 8)))
+        (off 0))
+    (declare (type fixnum off))
+    (sb-sys:with-pinned-objects (buf)
+      (let ((sap (sb-sys:vector-sap buf)))
+        (loop
+          (let ((n (%pread src-fd sap (* 256 1024) off)))
+            (declare (type fixnum n))
+            (cond
+              ((> n 0)
+               (let ((werr (full-write out-fd sap n)))
+                 (when werr (return-from %copy-staging-fd werr)))
+               (incf off n))
+              ((= n 0)
+               (return-from %copy-staging-fd nil))
+              ((/= (errno) sb-posix:eintr)
+               (return-from %copy-staging-fd (errno))))))))))
+
+(defun %run-separate-parallel (program files threads out-fd)
+  "Process independent -s files in parallel; file 0 streams directly to OUT-FD,
+files 1..N-1 stage into per-file memory/unlinked fds flushed in exact file order."
+  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (let* ((vec (coerce files 'simple-vector))
+         (nfiles (length vec))
+         (workers (min nfiles 8 (max 1 threads)))
+         (per-file-threads (if (>= nfiles workers)
+                               1
+                               (max 1 (floor threads workers))))
+         (stage-fds (make-array nfiles :element-type 'fixnum :initial-element -1))
+         (statuses (make-array nfiles :element-type 'fixnum :initial-element 0)))
+    (unwind-protect
+         (progn
+           (loop for i of-type fixnum from 1 below nfiles
+                 do (let ((fd (%open-staging-fd)))
+                      (when (< fd 0)
+                        ;; Fallback to serial execution if staging fd unavailable.
+                        (return-from %run-separate-parallel :fallback))
+                      (setf (aref stage-fds i) fd)))
+           (run-parallel
+            workers
+            (lambda (tid actual buf-sap)
+              (declare (ignore buf-sap))
+              (let ((local-prog (clone-sed-program program)))
+                (loop for i of-type fixnum from tid below nfiles by actual
+                      for dest-fd of-type fixnum = (if (zerop i) out-fd (aref stage-fds i))
+                      do (setf (aref statuses i)
+                               (%process-stream-file local-prog (svref vec i) dest-fd
+                                                     per-file-threads :last-file-p t))))))
+           (let ((status 0))
+             (dotimes (i nfiles status)
+               (let ((s (aref statuses i)))
+                 (when (= s +exit-fatal+)
+                   (return-from %run-separate-parallel +exit-fatal+))
+                 (unless (zerop s)
+                   (setf status s)))
+               (when (plusp i)
+                 (let ((werr (%copy-staging-fd (aref stage-fds i) out-fd)))
+                   (when werr
+                     (diag-errno werr "write error")
+                     (return-from %run-separate-parallel +exit-fatal+)))))))
+      (loop for i of-type fixnum from 1 below nfiles
+            for fd of-type fixnum = (aref stage-fds i)
+            when (>= fd 0) do (ignore-errors (%close fd))))))
+
+(defun %env-threads (unbuffered)
+  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (if unbuffered
+      1
+      (let ((raw (sb-ext:posix-getenv "SED_THREADS")))
+        (if (and raw (plusp (length raw)))
+            (let ((n (ignore-errors (parse-integer raw))))
+              (if (and n (plusp n)) n (ncpus)))
+            (ncpus)))))
+
+(defun run (config &key (out-fd 1))
+  "Execute sed according to CONFIG; returns the exit status."
+  ;; Dispatches CLI configuration to compile/execute sed.
+  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (when (and (sed-config-in-place config) (null (sed-config-files config)))
+    (diag "no input files")
+    (return-from run +exit-fatal+))
+  (let* ((utf8 (utf8-locale-p))
+         (unbuffered (sed-config-unbuffered config))
+         (program
+           (handler-case
+               (compile-sed-program
+                (%decode-cli-scripts (sed-config-scripts config) utf8)
+                :dialect (if (sed-config-regexp-extended config) :ere :bre)
+                :posix (sed-config-posix config)
+                :quiet (sed-config-quiet config)
+                :line-length (sed-config-line-length config)
+                :utf8 utf8
+                :sandbox (sed-config-sandbox config)
+                :line-delim (if (sed-config-null-data config) 0 10))
+             ((or invalid-regexp sed-script-error) (e)
+               (diag "~a" e)
+               (return-from run +exit-bad-usage+))))
+         (threads (%env-threads unbuffered)))
+    (if (sed-config-in-place config)
+        (let ((suffix (sed-config-in-place-suffix config))
+              (follow (sed-config-follow-symlinks config))
+              (files (sed-config-files config)))
+          (if (and (> (length files) 1) (> threads 1))
+              (%run-in-place-parallel program files suffix follow threads)
+              (let ((status 0))
+                (dolist (path files status)
+                  (let ((rc (%process-in-place-file program path suffix follow threads)))
+                    (unless (zerop rc)
+                      (return-from run rc)))))))
+        (let* ((files (or (sed-config-files config) (list "-")))
+               (fkind (sed-program-fast-kind program))
+               (separate-p (sed-config-separate config))
+               (multi-continuous (and (not separate-p)
+                                      (not (member fkind '(:subst :filter :translit)))
+                                      (> (length files) 1)))
+               (state (when multi-continuous (make-sed-vm-state)))
+               (status 0))
+          (when (and separate-p
+                     (> (length files) 1)
+                     (> threads 1)
+                     (not unbuffered)
+                     (not (find "-" files :test #'string=))
+                     (sed-program-independent-p program)
+                     (or (null fkind) (>= (length files) threads)))
+            (let ((res (%run-separate-parallel program files threads out-fd)))
+              (unless (eq res :fallback)
+                (return-from run res))))
+          (unwind-protect
+               (loop for tail on files
+                     for path = (car tail)
+                     for last-p = (or (sed-config-separate config) (null (cdr tail)))
+                     do (let ((rc (%process-stream-file program path out-fd threads
+                                                        :state state
+                                                        :last-file-p last-p
+                                                        :unbuffered unbuffered)))
+                          (cond
+                            ((= rc +exit-fatal+) (return-from run rc))
+                            ((not (zerop rc)) (setf status rc)))
+                          (when (and state (vm-quit-p state))
+                            (return-from run (vm-exit-code state)))))
+            (close-vm-state-files state))
+          status))))
+
+;;; driver.cl ends here
