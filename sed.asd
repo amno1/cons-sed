@@ -35,19 +35,12 @@
                "character-classes"
                "consutils-common"
                "consutils-io"
-               "consutils-pool")
+               "consutils-pool"
+               "cons-rg")
   :components ((:module "src"
                 :serial t
                 :components ((src "packages-api")
                              (src "common")
-                             (src "regex")
-                             (src "regex-parse")
-                             (src "regex-compile")
-                             (src "regex-prefilter")
-                             (src "regex-disasm")
-                             (src "regex-simd")
-                             (src "regex-jit")
-                             (src "regex-vm")
                              (src "subst")
                              (src "script")
                              (src "api")))))

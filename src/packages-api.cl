@@ -20,7 +20,7 @@
 (in-package #:cl-user)
 
 (defpackage #:sed.api
-  (:use #:cl)
+  (:use #:cl #:cons-rg)
   (:import-from #:consutils.common
    #:cstr
    #:cstring
