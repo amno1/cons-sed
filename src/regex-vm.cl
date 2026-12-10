@@ -113,6 +113,52 @@
 
 ;;; VM state & stack macros
 
+;;; Not trying a choice twice
+;;
+;; A pattern such as \(a+b*\)*c can fail in as many ways as there are splits of
+;; a run.  Without a back-reference or a counter, how a match goes on from an
+;; instruction and a position does not depend on how it got there, so where it
+;; failed once it need not try again.  Remembering costs, and is done only for a
+;; match that has failed often.
+
+(defconstant +vm-memo-after+ 2000
+  "The number of failures after which the choices of a match are remembered.")
+
+(defvar *kept-stack* nil
+  "A cons of the largest backtracking stack of a search, or nil.")
+
+(defvar *kept-memo* nil
+  "A cons of the bit vector of a search and the last bit set in it, or nil.")
+
+(defun fresh-memo ()
+  "Return a bit vector with no choice in it, that of the search if it has one."
+  (let ((kept *kept-memo*))
+    (if (and kept (car kept))
+        (let ((bits (car kept)))
+          (declare (type simple-bit-vector bits))
+          (fill bits 0 :end (1+ (the fixnum (cdr kept))))
+          (setf (cdr kept) -1)
+          bits)
+        (let ((bits (make-array 4096 :element-type 'bit :initial-element 0)))
+          (when kept
+            (setf (car kept) bits))
+          bits))))
+
+(defun make-choice-memo (regexp)
+  "Return a bit for each choice of a match of REGEXP, or nil if choices cannot
+be told apart by instruction and position."
+  (let ((ops (re-ops regexp)))
+    (declare (type u32-vector ops))
+    (and (zerop (re-counter-count regexp))
+         ;; the longest match needs every way to the end
+         (not (re-posix regexp))
+         (loop with pc of-type fixnum = 0
+               while (< pc (length ops))
+               for op = (re-word-op (aref ops pc))
+               never (= op +re-duplicate+)
+               do (incf pc (1+ (the fixnum (svref *re-opcode-extras* op)))))
+         (fresh-memo))))
+
 (defmacro with-vm-state (&body body)
   `(let* ((ops (re-ops regexp))
           (consts (re-consts regexp))
@@ -138,11 +184,14 @@
           (pc 0)
           (pos start)
           (best-end -1)
+          (failures 0)
+          (memo nil)
           (best-registers nil))
      (declare (type u32-vector ops)
               (type simple-vector consts)
               (type fixnum-vector stack counters registers)
               (type fixnum groups register-count sp choice pc pos best-end)
+              (type fixnum failures)
               (type fixnum start beg end stop)
               (dynamic-extent first-stack small-counters small-registers))
      (fill registers -1 :end register-count)
@@ -154,8 +203,16 @@
               (when (> (+ sp size) (length stack))
                 (when (> (length stack) +vm-stack-limit+)
                   (error "Stack overflow in regexp matcher"))
-                (let ((bigger (make-array (* 2 (length stack)) :element-type 'fixnum
-                                                               :initial-element 0)))
+                (let* ((kept *kept-stack*)
+                       (bigger
+                         (if (and kept (> (length (car kept)) (length stack)))
+                             (car kept)
+                             (make-array (* 2 (length stack))
+                                         :element-type 'fixnum
+                                         :initial-element 0))))
+                  (declare (type fixnum-vector bigger))
+                  (when kept
+                    (setf (car kept) bigger))
                   (replace bigger stack :end2 sp)
                   (setf stack bigger))))
             (push-choice (address position)
@@ -192,6 +249,25 @@
                       do (when (= (aref stack (+ frame 2)) address)
                            (return t))
                          (setf frame (aref stack frame)))))
+            (tried-p ()
+              ;; was the choice of this instruction at this position taken
+              (let ((key (+ (* (- pos start) (length ops)) pc))
+                    (bits memo))
+                (declare (type fixnum key)
+                         (type simple-bit-vector bits))
+                (when (>= key (length bits))
+                  (let ((bigger (make-array (max (* 2 (length bits)) (1+ key))
+                                            :element-type 'bit
+                                            :initial-element 0)))
+                    (setf bits (replace bigger bits)
+                          memo bits)
+                    (when *kept-memo*
+                      (setf (car *kept-memo*) bits))))
+                (let ((kept *kept-memo*))
+                  (when (and kept (> key (the fixnum (cdr kept))))
+                    (setf (cdr kept) key)))
+                (prog1 (= (sbit bits key) 1)
+                  (setf (sbit bits key) 1))))
             (restore-register ()
               (decf sp 4)
               (let ((number (aref stack (+ sp 2))))
@@ -538,16 +614,22 @@
               (wordend (require-that (word-end-p)))
               (jump (incf pc operand))
               (on-failure-jump
+               (when (and memo (tried-p))
+                 (go fail))
                (push-choice pc pos)
                (incf pc))
               (on-failure-jump-loop
                (cond ((loop-found-p pc)
                       (incf pc operand))
+                     ((and memo (tried-p))
+                      (go fail))
                      (t
                       (push-choice pc pos)
                       (incf pc))))
               (on-failure-jump-nastyloop
                (unless (loop-found-p (1- pc))
+                 (when (and memo (tried-p))
+                   (go fail))
                  (push-choice pc pos))
                (incf pc))
               (counter-reset
@@ -562,6 +644,8 @@
                (incf pc (re-signed-32 (aref ops (+ pc 1))))))
             (go next))
         fail
+          (when (= (incf failures) +vm-memo-after+)
+            (setf memo (make-choice-memo regexp)))
           (if (backtrack)
               (go next)
               (return-from match (if best-registers (best) -1)))))))
@@ -634,8 +718,12 @@ with regexp-search: FORWARD when START <= LIMIT). Returns match start or NIL."
   (let* ((pf (re-prefilter regexp))
          (kind (pf-kind pf))
          (forward (<= start limit))
-         (step (if forward 1 -1)))
-    (declare (type fixnum step))
+         (step (if forward 1 -1))
+         ;; the start positions share one stack and one record of choices
+         (*kept-stack* (list #()))
+         (*kept-memo* (cons nil -1)))
+    (declare (type fixnum step)
+             (dynamic-extent *kept-stack* *kept-memo*))
     (if (not (eq kind :none))
         (loop for position of-type fixnum = start
                 then (if (and forward (<= m -3))
