@@ -463,6 +463,10 @@ can return -(p + 3) on failure past [cs]+ so callers jump straight to p + 1."
                                    do (incf k (1- step))))
                     skip-pc)))))))))
 
+  (defconstant +jit-most-failures+ 2000
+    "The number of failures after which the code leaves a match to the
+interpreter, which does not try a choice twice.")
+
   (defun compile-regexp-jit (regexp)
     "Compile REGEXP bytecode to native x86-64 machine code on an RX mmap page.
 Populates RE-JIT-SAP / RE-JIT-PF-SAP / RE-JIT-PF-SKIP on REGEXP."
@@ -482,7 +486,10 @@ Populates RE-JIT-SAP / RE-JIT-PF-SAP / RE-JIT-PF-SKIP on REGEXP."
              (utf8 (re-utf8 regexp))
              (groups (min (re-group-count regexp) +re-max-regnum+))
              (ncounters (re-counter-count regexp))
-             (cnt-bytes (* 8 ncounters))
+             ;; The counters, or else the failures left.  With counters the
+             ;; interpreter could do no better.
+             (counting (and has-bt (zerop ncounters)))
+             (cnt-bytes (* 8 (if counting 1 ncounters)))
              (tagged-neg1 (ldb (byte 32 0) (ash -1 sb-vm:n-fixnum-tag-bits)))
              (pf (re-prefilter regexp))
              ;; Eligible for prefilter-offset entry fusion (skip already-verified ops[0]).
@@ -516,6 +523,11 @@ Populates RE-JIT-SAP / RE-JIT-PF-SAP / RE-JIT-PF-SKIP on REGEXP."
           ;; mov rbx, rsp ; lea r14, [rbx - +jit-bt-stack-bytes+]
           (xb-bytes* xb #x48 #x89 #xe3)
           (xb-bytes* xb #x4c #x8d #xb3) (xb-u32 xb (- +jit-bt-stack-bytes+))
+          (when counting
+            ;; mov qword [rbx], failures left
+            (xb-bytes* xb #x48 #xc7 #x83)
+            (xb-u32 xb 0)
+            (xb-u32 xb +jit-most-failures+))
           ;; Reset group registers 1..groups to tagged -1 so unmatched branches stay -1.
           (loop for g from 1 to groups
                 do (xb-bytes* xb #x49 #xc7 #x81) (xb-u32 xb (* 16 g)) (xb-u32 xb tagged-neg1)
@@ -713,6 +725,12 @@ Populates RE-JIT-SAP / RE-JIT-PF-SAP / RE-JIT-PF-SKIP on REGEXP."
               ;; test r10, r10 ; jnz fail-undo
               (xb-bytes* xb #x4d #x85 #xd2)
               (xb-jcc32 xb #x85 fail-undo)
+              (when counting
+                ;; sub qword [rbx], 1 ; jz :overflow
+                (xb-bytes* xb #x48 #x83 #xab)
+                (xb-u32 xb 0)
+                (xb-u8 xb 1)
+                (xb-jcc32 xb #x84 :overflow))
               ;; mov rsi, r11 ; jmp rax
               (xb-bytes* xb #x4c #x89 #xde #xff #xe0)
               (setf (gethash fail-undo labels) (xb-pos xb))
