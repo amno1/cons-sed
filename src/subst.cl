@@ -709,24 +709,10 @@ in global non-quiet mode."
                                             (slab-append-u8 slab rep-bytes))))))
                      (nonascii-hit-p (cp)
                        ,(ecase syntax-mode
-                          (:word
-                           ``(locally (declare (inline word-char-p))
-                               (and (<= ,cp #x10ffff)
-                                    (word-char-p (code-char ,cp) :unicode))))
-                          (:not-word
-                           ``(locally (declare (inline word-char-p))
-                               (not (and (<= ,cp #x10ffff)
-                                         (word-char-p (code-char ,cp) :unicode)))))
-                          (:space
-                           ``(locally (declare (inline whitespace-char-p))
-                               (and (<= ,cp #x10ffff)
-                                    (/= ,cp #x00a0)
-                                    (whitespace-char-p (code-char ,cp) :unicode))))
-                          (:not-space
-                           ``(locally (declare (inline whitespace-char-p))
-                               (not (and (<= ,cp #x10ffff)
-                                         (/= ,cp #x00a0)
-                                         (whitespace-char-p (code-char ,cp) :unicode)))))))
+                          (:word ``(word-code-p ,cp))
+                          (:not-word ``(not (word-code-p ,cp)))
+                          (:space ``(space-code-p ,cp))
+                          (:not-space ``(not (space-code-p ,cp)))))
                      (step-edges (base-pos edges-form)
                        `(let ((edges ,edges-form))
                           (declare (type (unsigned-byte 64) edges))
@@ -1209,7 +1195,9 @@ CHUNK-START and CHUNK-END must lie on LINE-DELIM boundaries."
                                     (and (= m-end cand) (= cand min-next-pos)))
                                 (let ((next-try (if (<= m-end -3)
                                                     (- -2 m-end)
-                                                    (1+ cand))))
+                                                    (%next-start
+                                                     nil in-sap utf8 cand
+                                                     line-content-end))))
                                   (declare (type fixnum next-try))
                                   (if (<= next-try line-content-end)
                                       (setf pos next-try)
@@ -1473,7 +1461,10 @@ Performs zero slab allocation."
                       (declare (type fixnum m))
                       (when (>= m 0)
                         (return t))
-                      (let ((next-try (if (<= m -3) (- -2 m) (1+ cand))))
+                      (let ((next-try (if (<= m -3)
+                                          (- -2 m)
+                                          (%next-start nil in-sap (re-utf8 regexp)
+                                                       cand line-content-end))))
                         (declare (type fixnum next-try))
                         (if (<= next-try line-content-end)
                             (setf pos next-try)
@@ -1966,7 +1957,11 @@ write ordered output to OUT-FD.  Returns NIL on success or an errno on write fai
                                  ((>= m 0) t)
                                  (bol-pf-p nil)
                                  (t
-                                  (let ((next-try (if (<= m -3) (- -2 m) (1+ cand))))
+                                  (let ((next-try (if (<= m -3)
+                                                      (- -2 m)
+                                                      (%next-start
+                                                       nil sap (re-utf8 regexp)
+                                                       cand cend))))
                                     (declare (type fixnum next-try))
                                     (and (<= next-try cend)
                                          (not (null (search-sap regexp sap next-try cend
@@ -3310,7 +3305,9 @@ Returns (VALUES MATCHED-P LINE-START LINE-CONTENT-END LINE-END)."
                              t)
                             (bol-p nil)
                             ((< cand lce)
-                             (not (null (search-sap re sap (1+ cand) lce ls lce lce regs))))
+                             (not (null (search-sap
+                                    re sap (%next-start nil sap (re-utf8 re) cand lce)
+                                    lce ls lce lce regs))))
                             (t nil))))
                 (declare (type fixnum prev-nl ls nl lce le))
                 (when hit

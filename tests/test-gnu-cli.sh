@@ -231,6 +231,14 @@ check en_US.UTF-8 utf8.txt 's/[a-z]*a$/END/'
 check C sample.txt '0~1F'
 check C sample.txt -n '0~2F'
 
+# no match begins inside a character
+printf 'é — “q” z_1 ٣\n\302\240x\342\200\203y\n' > classes.txt
+for e in 's/[[:punct:]]/X/' 's/[[:punct:]]/X/g' 's/\W/X/' 's/\W+/X/g' \
+         's/\w+/<&>/g' 's/\S+/_/g' 's/([[:cntrl:]])/X/' '/[[:punct:]]/!d' \
+         's/[[:lower:]]/X/' 's/[^[:alpha:]]/X/g'; do
+  check C.UTF-8 classes.txt -E "$e"
+done
+
 out=$("$BIN/sed" --version); rc=$?
 [ "$rc" = 0 ] && [[ "$out" == sed* ]] && pass=$((pass + 1)) || {
   fail=$((fail + 1))
