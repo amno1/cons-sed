@@ -23,7 +23,7 @@
    #:+s-ifmt+
    #:+s-iflnk+
    #:+s-ifreg+
-   #:*help-header*
+   #:*package-help-header*
    #:%close
    #:%fstat
    #:with-fd-status
