@@ -22,7 +22,7 @@ SBCL_RT_OBJS := $(filter-out $(SBCL_RT_DIR)/shrinkwrap-%.o $(SBCL_RT_DIR)/standa
 SHRINKWRAP_LDFLAGS ?= $(SHRINKWRAP_PIE_FLAG) -Wl,--export-dynamic
 SHRINKWRAP_LIBS ?= $(SBCL_OS_LIBS)
 
-DEPS := sed.asd $(wildcard src/*.cl ../common/*.asd ../common/src/*.cl ../common/src/regex/*.cl)
+DEPS := sed.asd $(wildcard src/*.cl ../consutils/common/*.asd ../consutils/common/src/*.cl ../cons-rg/*.asd ../cons-rg/src/*.cl)
 
 # Direct save-lisp-and-die: skips UIOP restore-image wrapper and strips ASDF/UIOP hooks.
 # Compile under COMPILE_LISPFLAGS first so cold builds never hit DYNAMIC_SPACE_SIZE (256M),
@@ -67,49 +67,49 @@ SAVE_FLAGS := \
 
 .PHONY: all generic shrinkwrap clean
 
-all: ../bin/sed
+all: bin/sed
 
-generic: ../bin/sed-generic
+generic: bin/sed-generic
 
-shrinkwrap: ../bin/sed-shrinkwrap
+shrinkwrap: bin/sed-shrinkwrap
 
-../bin/sed: $(DEPS)
-	@mkdir -p ../bin
+bin/sed: $(DEPS)
+	@mkdir -p bin
 	rm -f $@
 	$(LISP) $(COMPILE_LISPFLAGS) $(COMPILE_FLAGS)
 	SED_OUT=$@ SED_EXEC=1 $(LISP) $(LISPFLAGS) $(SAVE_FLAGS)
 
-../bin/sed-generic: $(DEPS)
-	@mkdir -p ../bin /tmp/sed-generic-fasl
+bin/sed-generic: $(DEPS)
+	@mkdir -p bin /tmp/sed-generic-fasl
 	rm -f $@
 	SED_NO_SIMD=1 SED_FASL_DIR=/tmp/sed-generic-fasl/ $(LISP) $(COMPILE_LISPFLAGS) $(COMPILE_FLAGS)
 	SED_NO_SIMD=1 SED_FASL_DIR=/tmp/sed-generic-fasl/ SED_OUT=$@ SED_EXEC=1 \
 		$(LISP) $(LISPFLAGS) $(SAVE_FLAGS)
 
-../bin/sed.core: $(DEPS)
-	@mkdir -p ../bin
+bin/sed.core: $(DEPS)
+	@mkdir -p bin
 	rm -f $@
 	$(LISP) $(COMPILE_LISPFLAGS) $(COMPILE_FLAGS)
 	SED_OUT=$@ SED_EXEC=0 $(LISP) $(LISPFLAGS) $(SAVE_FLAGS)
 
-../bin/sed-shrinkwrap.s: ../bin/sed.core
+bin/sed-shrinkwrap.s: bin/sed.core
 	@test -f $(SBCL_ROOT)/tools-for-build/elftool.lisp || \
 		{ echo "elftool.lisp not found under SBCL_ROOT=$(SBCL_ROOT)" >&2; exit 1; }
 	$(LISP) --script $(SBCL_ROOT)/tools-for-build/elftool.lisp split $(ELFTOOL_FLAGS) \
-		../bin/sed.core ../bin/sed-shrinkwrap.s
+		bin/sed.core bin/sed-shrinkwrap.s
 
-../bin/sed-shrinkwrap-core.o: ../bin/sed-shrinkwrap.s
+bin/sed-shrinkwrap-core.o: bin/sed-shrinkwrap.s
 	@test -f $@
 
-../bin/sed-shrinkwrap: ../bin/sed-shrinkwrap.s ../bin/sed-shrinkwrap-core.o
+bin/sed-shrinkwrap: bin/sed-shrinkwrap.s bin/sed-shrinkwrap-core.o
 	@test -f $(SBCL_RT_DIR)/runtime.o || \
 		{ echo "Build runtime objects first: make -C $(SBCL_RT_DIR) sbcl" >&2; exit 1; }
 	$(CC) $(SHRINKWRAP_LDFLAGS) -o $@ \
-		../bin/sed-shrinkwrap.s ../bin/sed-shrinkwrap-core.o \
+		bin/sed-shrinkwrap.s bin/sed-shrinkwrap-core.o \
 		$(SBCL_RT_OBJS) \
 		$(SHRINKWRAP_LIBS)
 
 clean:
-	rm -f ../bin/sed ../bin/sed-generic ../bin/sed-shrinkwrap \
-		../bin/sed.core ../bin/sed-shrinkwrap.s ../bin/sed-shrinkwrap-core.o \
+	rm -f bin/sed bin/sed-generic bin/sed-shrinkwrap \
+		bin/sed.core bin/sed-shrinkwrap.s bin/sed-shrinkwrap-core.o \
 		src/*.fasl
