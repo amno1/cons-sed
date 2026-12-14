@@ -55,11 +55,11 @@
                  slab-append-sap slab-append-u8 slab-append-u8-slice slab-append-byte))
 (defun slab-reset (slab)
   (declare (type out-slab slab))
-  (setf (slab-len slab) 0
-        (slab-pass-sap slab) nil
-        (slab-pass-len slab) 0)
-  (when (slab-aux slab)
-    (slab-reset (slab-aux slab)))
+  (loop for s of-type (or null out-slab) = slab then (slab-aux s)
+        while s
+        do (setf (slab-len s) 0
+                 (slab-pass-sap s) nil
+                 (slab-pass-len s) 0))
   slab)
 
 (defun slab-set-passthrough (slab sap start end)
@@ -68,7 +68,9 @@ and has no buffered bytes; otherwise append into SLAB-BUF."
   (declare (type out-slab slab)
            (type sb-sys:system-area-pointer sap)
            (type fixnum start end)
-           (optimize (speed 3) (safety 0)))
+           (optimize (speed 3) (safety 0))
+           ;; A SAP stored in a struct slot is boxed.
+           (sb-ext:muffle-conditions sb-ext:compiler-note))
   (let ((n (- end start)))
     (declare (type fixnum n))
     (when (plusp n)
@@ -166,9 +168,7 @@ and has no buffered bytes; otherwise append into SLAB-BUF."
        (t code)))
     (utf8
      (let ((ch (code-char code)))
-       (if ch
-           (char-code (if (eq mode :upper) (char-upcase ch) (char-downcase ch)))
-           code)))
+       (char-code (if (eq mode :upper) (char-upcase ch) (char-downcase ch)))))
     (t code)))
 
 (defun %append-cased-sap (slab sap start end case-mode next-case utf8)
@@ -208,7 +208,9 @@ Returns updated NEXT-CASE."
            (type sb-sys:system-area-pointer in-sap)
            (type simple-vector rep-ops)
            (type fixnum-vector registers)
-           (optimize (speed 3) (safety 0)))
+           (optimize (speed 3) (safety 0))
+           ;; The SAP is boxed at the full call to %APPEND-CASED-SAP.
+           (sb-ext:muffle-conditions sb-ext:compiler-note))
   (let ((case-mode :none)
         (next-case :none))
     (declare (type keyword case-mode next-case))
@@ -989,7 +991,9 @@ CHUNK-START and CHUNK-END must lie on LINE-DELIM boundaries."
            (type fixnum chunk-start chunk-end)
            (type out-slab slab)
            (type fixnum-vector registers)
-           (optimize (speed 3) (safety 0)))
+           (optimize (speed 3) (safety 0))
+           ;; The SAP is boxed at the full call to the SIMD kernel.
+           (sb-ext:muffle-conditions sb-ext:compiler-note))
   (when (>= chunk-start chunk-end)
     (return-from sed-subst-chunk nil))
   (let ((cr (sspec-charset-run spec)))
@@ -1507,7 +1511,8 @@ Returns the number of replacements applied."
     (when (and global-p (= pat-len 1))
       (simd-replace-u8-sap sap chunk-start chunk-end sap chunk-start
                            (aref literal 0) (aref rep-bytes 0) case-fold)
-      (return-from sed-patch-in-place-chunk (- chunk-end chunk-start)))
+      (return-from sed-patch-in-place-chunk
+        (the fixnum (- chunk-end chunk-start))))
     (loop while (< pos lit-limit)
           for hit of-type fixnum = (if (= pat-len 1)
                                        (let ((b0 (aref literal 0)))
@@ -1577,7 +1582,9 @@ final 4 MiB so trailing work steals finish without head-of-line stalls."
 (defun %flush-slab (out-fd slab)
   (declare (type fixnum out-fd)
            (type out-slab slab)
-           (optimize (speed 3) (safety 0)))
+           (optimize (speed 3) (safety 0))
+           ;; The SAP is boxed at the full call to FULL-WRITE.
+           (sb-ext:muffle-conditions sb-ext:compiler-note))
   (let ((psap (slab-pass-sap slab)))
     (cond
       (psap
@@ -1591,13 +1598,15 @@ final 4 MiB so trailing work steals finish without head-of-line stalls."
   "Advise the kernel to drop completed page-aligned MAP_PRIVATE file pages
 strictly before DONE-END. Returns updated RELEASED-TO."
   (declare (type sb-sys:system-area-pointer sap)
-           (type fixnum released-to done-end))
+           (type fixnum released-to done-end)
+           ;; The SAP is boxed at the full call to %MADVISE.
+           (sb-ext:muffle-conditions sb-ext:compiler-note))
   (let ((page-end (logandc2 done-end 4095)))
     (declare (type fixnum page-end))
     (if (> page-end released-to)
         (progn
           (%madvise (sb-sys:sap+ sap released-to)
-                    (- page-end released-to)
+                    (the fixnum (- page-end released-to))
                     +madv-dontneed+)
           page-end)
         released-to)))
@@ -1912,7 +1921,8 @@ write ordered output to OUT-FD.  Returns NIL on success or an errno on write fai
                                       -1
                                       (simd-find-u8-sap-backward sap pos hit delim)))
                          (line-start (if (< prev-nl 0) pos (1+ prev-nl)))
-                         (nl (simd-find-u8-sap-forward sap (+ hit pat-len) end delim))
+                         (nl (simd-find-u8-sap-forward sap (the fixnum (+ hit pat-len))
+                                                       end delim))
                          (rec-end (if (< nl 0) end (1+ nl))))
                     (declare (type fixnum prev-nl line-start nl rec-end))
                     (if keep-matching-p
@@ -2028,7 +2038,9 @@ write ordered output to OUT-FD.  Returns NIL on success or an errno on write fai
            (type out-slab out-slab)
            (type ub8-vector lut)
            (type (unsigned-byte 8) range-lo range-hi)
-           (optimize (speed 3) (safety 0)))
+           (optimize (speed 3) (safety 0))
+           ;; The SAP is boxed at the full call to the SIMD kernel.
+           (sb-ext:muffle-conditions sb-ext:compiler-note))
   (let ((n (- end start)))
     (declare (type fixnum n))
     (when (<= n 0)
@@ -2210,6 +2222,7 @@ with MADV_DONTNEED when RELEASE-MMAP-P is true."
       (sed-resolve-line-bounds-sap sap len delim n1 n2
                                    :threads (min threads 4)
                                    :release-mmap-p release-mmap-p)
+    (declare (type fixnum off1 off2))
     (if (> off2 off1)
         (%write-sap-streaming out-fd sap off1 off2
                               :release-mmap-p release-mmap-p
@@ -2236,7 +2249,9 @@ with MADV_DONTNEED when RELEASE-MMAP-P is true."
   "Execute -n '$p' or '$!d' in O(last line length) via backward delimiter search."
   (declare (type sb-sys:system-area-pointer sap)
            (type fixnum len out-fd)
-           (type (unsigned-byte 8) delim))
+           (type (unsigned-byte 8) delim)
+           ;; The SAP is boxed at the full call to FULL-WRITE.
+           (sb-ext:muffle-conditions sb-ext:compiler-note))
   (when (<= len 0)
     (return-from sed-tail-sap nil))
   (let ((start (sed-last-line-start-sap sap len delim)))
@@ -2382,11 +2397,11 @@ Returns (VALUES WRITE-ERRNO MATCHED-P)."
   (cond
     ((zerop start)
      (let ((rem (mod lno step)))
-       (if (zerop rem) lno (+ lno (- step rem)))))
+       (if (zerop rem) lno (the fixnum (+ lno (- step rem))))))
     ((<= lno start) start)
     (t
      (let ((rem (mod (- lno start) step)))
-       (if (zerop rem) lno (+ lno (- step rem)))))))
+       (if (zerop rem) lno (the fixnum (+ lno (- step rem))))))))
 
 (defun %skip-delims-sap (sap pos end delim skip)
   "Advance POS past SKIP occurrences of DELIM in SAP[POS..END).

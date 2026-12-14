@@ -26,6 +26,8 @@
 (declaim (optimize (speed 3) (safety 1)))
 
 
+(declaim (ftype (function () (values fixnum &optional)) ncpus))
+
 (defconstant +exit-bad-usage+ 1
   "Exit status for invalid command syntax, regex, or CLI usage.")
 
