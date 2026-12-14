@@ -42,6 +42,7 @@
             (declare (ignore err))
             (unless target
               (return-from %resolve-in-place-target cur))
+            (setf target (coerce (the string target) 'simple-string))
             (setf cur
                   (if (and (plusp (length target)) (char= (char target 0) #\/))
                       target
@@ -52,6 +53,9 @@
 
 (defun %backup-name (path suffix)
   "Compute GNU sed -i backup filename from PATH and SUFFIX (expanding `*')."
+  (declare (type string path)
+           (type string suffix))
+  (setf suffix (coerce suffix 'simple-string))
   (if (find #\* suffix)
       (with-output-to-string (out)
         (loop for ch across suffix
@@ -89,7 +93,7 @@ of mmap/munmap in -i mode.")
 (declaim (inline %st-nlink))
 (defun %st-nlink (status)
   (declare (type sb-sys:system-area-pointer status))
-  #+x86-64 (sb-sys:sap-ref-64 status 16)
+  #+x86-64 (the fixnum (sb-sys:sap-ref-64 status 16))
   #-x86-64 (sb-sys:sap-ref-32 status 20))
 
 (defun %read-exact-fd (fd buf size)
