@@ -2,7 +2,7 @@
 ;;; Usage: run-sbcl.sh --noinform --no-userinit --non-interactive --load make-bench-data.cl -- OUT-DIR [SCALE]
 
 (require :asdf)
-(load (merge-pathnames "../../../tests/common/gnu-test.cl" *load-truename*))
+(load (merge-pathnames "../../../consutils/tests/common/gnu-test.cl" *load-truename*))
 
 (defpackage #:consutils.bench.sed-corpus
   (:use #:cl #:consutils.gnu-test))

@@ -3,7 +3,7 @@
 #
 #   BIN=/dir/with/our/binaries tests/test-gnu-cli.sh
 
-BIN=${BIN:-$(cd "$(dirname "$0")/../../bin" && pwd)}
+BIN=${BIN:-$(cd "$(dirname "$0")/../bin" && pwd)}
 GNU_BIN=${GNU_BIN:-}
 
 dir=$(mktemp -d)

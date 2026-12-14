@@ -19,10 +19,10 @@
 (defvar *impl* (or (sb-ext:posix-getenv "IMPL") "avx512"))
 (defvar *sed-bin*
   (or (sb-ext:posix-getenv "SED_BIN")
-      (namestring (truename (merge-pathnames "../../../bin/sed" *here*)))))
+      (namestring (truename (merge-pathnames "../../bin/sed" *here*)))))
 (defvar *generic-bin*
   (or (sb-ext:posix-getenv "GENERIC_BIN")
-      (namestring (merge-pathnames "../../../bin/sed-generic" *here*))))
+      (namestring (merge-pathnames "../../bin/sed-generic" *here*))))
 (defvar *gnu-sed* (or (sb-ext:posix-getenv "GNU_SED") "/usr/bin/sed"))
 (defvar *locale* (or (sb-ext:posix-getenv "LC_ALL") "C"))
 (defvar *rounds* (parse-integer (or (sb-ext:posix-getenv "ROUNDS") "3")))

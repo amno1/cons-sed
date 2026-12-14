@@ -13,7 +13,7 @@
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
-OURS=${OURS:-$(cd "$HERE/../../../bin" && pwd)/sed}
+OURS=${OURS:-$(cd "$HERE/../../bin" && pwd)/sed}
 RIPGSED=${RIPGSED:-$HOME/repos/sed/ripgsed/target/release/ripgsed}
 GNU_SED=${GNU_SED:-/usr/bin/sed}
 

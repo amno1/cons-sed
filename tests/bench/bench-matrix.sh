@@ -24,7 +24,7 @@ set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 DATA_DIR=${DATA_DIR:-/dev/shm/consutils-sed-bench}
-OUR_SED=${OUR_SED:-$(cd "$HERE/../../../bin" && pwd)/sed}
+OUR_SED=${OUR_SED:-$(cd "$HERE/../../bin" && pwd)/sed}
 GNU_SED=${GNU_SED:-/usr/bin/sed}
 RIPGSED=${RIPGSED:-$HOME/repos/sed/ripgsed/target/release/ripgsed}
 RIPSED=${RIPSED:-$HOME/repos/sed/ripsed/target/release/ripsed}

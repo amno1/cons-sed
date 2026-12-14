@@ -7,8 +7,8 @@
 ;;;;   - Verify exact md5sum stdout parity across all contenders.
 ;;;;
 ;;;; Environment:
-;;;;   SED_BIN      path to bin/sed (default: ../../../bin/sed)
-;;;;   GENERIC_BIN  path to SED_NO_SIMD=1 bin/sed-generic (default: ../../../bin/sed-generic)
+;;;;   SED_BIN      path to bin/sed (default: ../../bin/sed)
+;;;;   GENERIC_BIN  path to SED_NO_SIMD=1 bin/sed-generic (default: ../../bin/sed-generic)
 ;;;;   GNU_SED      path to GNU sed (default: /usr/bin/sed)
 ;;;;   LC_ALL       locale (default: C)
 ;;;;   ROUNDS       timed invocations per worker pass (default: 3)
@@ -27,10 +27,10 @@
        (merge-pathnames "repos/sbcl-512/run-sbcl.sh" (user-homedir-pathname)))))
 (defparameter *sed-bin*
   (or (sb-ext:posix-getenv "SED_BIN")
-      (namestring (truename (merge-pathnames "../../../bin/sed" *here*)))))
+      (namestring (truename (merge-pathnames "../../bin/sed" *here*)))))
 (defparameter *generic-bin*
   (or (sb-ext:posix-getenv "GENERIC_BIN")
-      (namestring (merge-pathnames "../../../bin/sed-generic" *here*))))
+      (namestring (merge-pathnames "../../bin/sed-generic" *here*))))
 (defparameter *gnu-sed* (or (sb-ext:posix-getenv "GNU_SED") "/usr/bin/sed"))
 (defparameter *locale* (or (sb-ext:posix-getenv "LC_ALL") "C"))
 
