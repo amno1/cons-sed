@@ -62,23 +62,6 @@
                  (slab-pass-len s) 0))
   slab)
 
-(defun slab-set-passthrough (slab sap start end)
-  "Record SAP[START..END) for zero-copy write when SLAB permits passthrough
-and has no buffered bytes; otherwise append into SLAB-BUF."
-  (declare (type out-slab slab)
-           (type sb-sys:system-area-pointer sap)
-           (type fixnum start end)
-           (optimize (speed 3) (safety 0))
-           ;; A SAP stored in a struct slot is boxed.
-           (sb-ext:muffle-conditions sb-ext:compiler-note))
-  (let ((n (- end start)))
-    (declare (type fixnum n))
-    (when (plusp n)
-      (if (and (slab-allow-pass slab) (zerop (slab-len slab)))
-          (setf (slab-pass-sap slab) (sb-sys:sap+ sap start)
-                (slab-pass-len slab) n)
-          (slab-append-sap slab sap start end)))))
-
 (defun slab-ensure (slab extra)
   (declare (type out-slab slab) (type fixnum extra) (optimize (speed 3) (safety 0)))
   (let* ((buf (slab-buf slab))
@@ -105,6 +88,23 @@ and has no buffered bytes; otherwise append into SLAB-BUF."
       (slab-ensure slab n)
       (sb-kernel:copy-ub8-from-system-area sap start (slab-buf slab) (slab-len slab) n)
       (incf (slab-len slab) n))))
+
+(defun slab-set-passthrough (slab sap start end)
+  "Record SAP[START..END) for zero-copy write when SLAB permits passthrough
+and has no buffered bytes; otherwise append into SLAB-BUF."
+  (declare (type out-slab slab)
+           (type sb-sys:system-area-pointer sap)
+           (type fixnum start end)
+           (optimize (speed 3) (safety 0))
+           ;; A SAP stored in a struct slot is boxed.
+           (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (let ((n (- end start)))
+    (declare (type fixnum n))
+    (when (plusp n)
+      (if (and (slab-allow-pass slab) (zerop (slab-len slab)))
+          (setf (slab-pass-sap slab) (sb-sys:sap+ sap start)
+                (slab-pass-len slab) n)
+          (slab-append-sap slab sap start end)))))
 
 (defun slab-append-u8 (slab vec)
   (declare (type out-slab slab) (type ub8-vector vec) (optimize (speed 3) (safety 0)))
