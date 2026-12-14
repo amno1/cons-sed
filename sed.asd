@@ -9,7 +9,7 @@
       (let* ((dir (make-pathname :directory (pathname-directory this-file)
                                  :name nil :type nil))
              (common (merge-pathnames
-                      (make-pathname :directory '(:relative :up "consutils" "common"))
+                      (make-pathname :directory '(:relative :up "conslib"))
                       dir))
              (char-classes (probe-file
                             (merge-pathnames

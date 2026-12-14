@@ -22,7 +22,7 @@ SBCL_RT_OBJS := $(filter-out $(SBCL_RT_DIR)/shrinkwrap-%.o $(SBCL_RT_DIR)/standa
 SHRINKWRAP_LDFLAGS ?= $(SHRINKWRAP_PIE_FLAG) -Wl,--export-dynamic
 SHRINKWRAP_LIBS ?= $(SBCL_OS_LIBS)
 
-DEPS := sed.asd $(wildcard src/*.cl ../consutils/common/*.asd ../consutils/common/src/*.cl ../cons-rg/*.asd ../cons-rg/src/*.cl)
+DEPS := sed.asd $(wildcard src/*.cl ../conslib/*.asd ../conslib/src/*.cl ../cons-rg/*.asd ../cons-rg/src/*.cl)
 
 # Direct save-lisp-and-die: skips UIOP restore-image wrapper and strips ASDF/UIOP hooks.
 # Compile under COMPILE_LISPFLAGS first so cold builds never hit DYNAMIC_SPACE_SIZE (256M),

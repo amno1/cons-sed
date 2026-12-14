@@ -75,9 +75,8 @@ present; script compilation and stream editing are not yet implemented.
 
 ## Building
 
-This repository expects `consutils` (for `consutils/common`), `cons-rg` and
-`character-classes` next to it, in the same parent directory. `make` builds
-`bin/sed`.
+This repository expects `conslib`, `cons-rg` and `character-classes` next to it, in the same
+parent directory. `make` builds `bin/sed`.
 
 ## About
 
