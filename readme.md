@@ -43,6 +43,31 @@ y
 x
 ```
 
+## Use from the REPL
+
+The `sed` system has a function that works on strings and files, so that no
+process is started:
+
+```lisp
+(asdf:load-system :sed)
+
+;; Substitute
+(sed:sed-string "s/l/L/g" (format nil "hello~%"))
+;; => "heLLo\n"
+
+;; Print one line
+(sed:sed-string "2p" (format nil "a~%b~%c~%") :quiet t)
+;; => "b\n"
+
+;; Delete lines
+(sed:sed-string "2,4d" (format nil "1~%2~%3~%4~%5~%"))
+;; => "1\n5\n"
+
+;; Extended regexps and groups
+(sed:sed-string "s/(a)(b)/\\2\\1/" (format nil "ab~%") :regexp-extended t)
+;; => "ba\n"
+```
+
 ## Differences from GNU
 
 Stub only: GNU `sed` CLI option parsing and empty CLI/REPL skeletons are
