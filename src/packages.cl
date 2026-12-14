@@ -48,6 +48,7 @@
    #:with-help-and-version)
   (:import-from #:consutils.io
    #:full-write
+   #:full-writev
    #:null-sap)
   (:import-from #:consutils.pool
    #:ncpus

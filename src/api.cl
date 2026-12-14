@@ -762,7 +762,7 @@ alternating gaps and filename records via writev(2). Returns (VALUES NEW-LNO NEW
     (declare (type fixnum max-iov iov-cnt pos cursor))
     (flet ((flush-iov ()
              (when (plusp iov-cnt)
-               (let ((werr (%full-writev out-fd iov-sap iov-cnt)))
+               (let ((werr (full-writev out-fd iov-sap iov-cnt)))
                  (when werr
                    (return-from %emit-step-filename-wave (values lno target werr))))
                (setf iov-cnt 0)))

@@ -2454,7 +2454,7 @@ or the target line begins at/past END."
             (flet ((flush-iov (done-pos)
                      (declare (type fixnum done-pos))
                      (when (plusp iov-cnt)
-                       (let ((werr (%full-writev out-fd iov-sap iov-cnt)))
+                       (let ((werr (full-writev out-fd iov-sap iov-cnt)))
                          (when werr
                            (return-from %sed-step-filename-writev werr)))
                        (setf iov-cnt 0
@@ -2571,7 +2571,7 @@ or the target line begins at/past END."
   (let ((cnt (aref st +sf-iov-cnt+)))
     (declare (type fixnum cnt))
     (when (plusp cnt)
-      (let ((werr (%full-writev out-fd iov-sap cnt)))
+      (let ((werr (full-writev out-fd iov-sap cnt)))
         (when werr
           (setf (svref ctrl 2) 1)
           (return-from %step-fn-flush-iov werr)))
