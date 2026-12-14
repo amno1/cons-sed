@@ -65,4 +65,5 @@
                 :components ((src "packages")
                              (src "cli-options")
                              (src "driver")
+                             (src "repl")
                              (src "main")))))

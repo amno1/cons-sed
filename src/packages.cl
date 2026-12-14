@@ -45,8 +45,11 @@
    #:utf8-locale-p
    #:with-cli-args
    #:print-version-info
-   #:with-help-and-version)
+   #:with-help-and-version
+   #:*program-name*
+   #:*signal-usage-errors*)
   (:import-from #:conslib.io
+   #:call-with-output-fd
    #:full-write
    #:full-writev
    #:null-sap)

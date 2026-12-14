@@ -177,7 +177,6 @@
 
    ;; Programmatic / REPL API
    #:compile-script
-   #:sed-string
-   #:sed))
+   #:sed-string))
 
 ;;; packages-api.cl ends here

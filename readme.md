@@ -45,28 +45,56 @@ x
 
 ## Use from the REPL
 
-The `sed` system has a function that works on strings and files, so that no
-process is started:
+`sed:sed` is the command as a function, like the functions of `shellutils`:
+it takes the script and the files, the keywords are the long options of the
+command, and the result is written to `:stream`, which is `*standard-output*`
+unless you say. It returns the exit status. `sed:sed-string` works on a string
+and returns the string.
 
 ```lisp
 (asdf:load-system :sed)
 
-;; Substitute
-(sed:sed-string "s/l/L/g" (format nil "hello~%"))
-;; => "heLLo\n"
+;; Substitute in a file
+(sed:sed "s/l/L/g" "c.txt")
+;; prints: heLLo
+;; prints: worLd
+;; => 0
 
 ;; Print one line
-(sed:sed-string "2p" (format nil "a~%b~%c~%") :quiet t)
-;; => "b\n"
+(sed:sed "2p" "c.txt" :quiet t)
+;; prints: world
+;; => 0
 
-;; Delete lines
-(sed:sed-string "2,4d" (format nil "1~%2~%3~%4~%5~%"))
-;; => "1\n5\n"
+;; Several scripts, as several -e
+(sed:sed nil "c.txt" :expression '("s/o/0/" "2d"))
+;; prints: hell0
+;; => 0
 
 ;; Extended regexps and groups
-(sed:sed-string "s/(a)(b)/\\2\\1/" (format nil "ab~%") :regexp-extended t)
-;; => "ba\n"
+(sed:sed "s/(l+)/<\\1>/" "c.txt" :regexp-extended t)
+;; prints: he<ll>o
+;; => 0
+
+;; The result in a string
+(with-output-to-string (s)
+  (sed:sed "1d" "c.txt" :stream s))
+;; => "world\n"
+
+;; Edit a file in place, with a backup
+(sed:sed "s/o/0/" "c.txt" :in-place ".bak")
+;; => 0
+
+;; A string in, a string out
+(sed:sed-string "s/l/L/g" (format nil "hello~%"))
+;; => "heLLo\n"
 ```
+
+`sed` takes the long options of the command as keywords, without the dashes:
+`:quiet`, `:regexp-extended`, `:expression`, `:file`, `:in-place`, `:separate`,
+`:null-data`, `:posix`, `:sandbox` and so on. A flag takes true; `:in-place`
+takes true or the suffix of the backups; `:expression` and `:file` take a list
+as well. The script may be `nil` when they give it. A bad option signals
+`conslib.common:usage-error`, and does not exit.
 
 ## Differences from GNU
 
@@ -75,8 +103,8 @@ present; script compilation and stream editing are not yet implemented.
 
 ## Building
 
-This repository expects `conslib`, `cons-rg` and `character-classes` next to it, in the same
-parent directory. `make` builds `bin/sed`.
+This repository expects `conslib`, `cons-rg` and `character-classes` next to
+it, in the same parent directory. `make` builds `bin/sed`.
 
 ## About
 

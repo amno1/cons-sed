@@ -65,9 +65,14 @@ SAVE_FLAGS := \
                                         :save-runtime-options t \
                                         :purify t)))'
 
-.PHONY: all generic shrinkwrap clean
+.PHONY: all generic shrinkwrap clean test
 
 all: bin/sed
+
+test: bin/sed
+	$(LISP) --noinform --non-interactive --load tests/test-kernels.lisp
+	$(LISP) --script tests/test-repl.lisp
+	sh tests/test-gnu-cli.sh
 
 generic: bin/sed-generic
 
