@@ -73,6 +73,12 @@ process is started:
 Stub only: GNU `sed` CLI option parsing and empty CLI/REPL skeletons are
 present; script compilation and stream editing are not yet implemented.
 
+## Building
+
+This repository expects `consutils` (for `consutils/common`), `cons-rg` and
+`character-classes` next to it, in the same parent directory. `make` builds
+`bin/sed`.
+
 ## About
 
 A GNU `sed` clone for SBCL.
