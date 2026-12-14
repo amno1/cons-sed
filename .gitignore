@@ -1,0 +1,7 @@
+*.fasl
+bin/
+*.core
+*.o
+*.s
+nohup.out
+tests/bench/data/
