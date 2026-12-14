@@ -24,7 +24,9 @@
 
 (declaim (optimize (speed 3) (safety 1)))
 
-(define-main ("sed")
+;; SIGTERM keeps SBCL's handler, so that the exit unwinds and removes the
+;; temporary file of -i.
+(define-main ("sed" :reset-sigterm nil)
   (let ((config (parse-cli-args (rest sb-ext:*posix-argv*))))
     (with-help-and-version (sed-config-action config)
       (run config))))
