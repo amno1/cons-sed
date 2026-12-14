@@ -910,7 +910,7 @@ when no pool workers are free."
 (defun %fd-mode-and-size (fd)
   "Return the mode and size of the open file FD, or NIL if fstat fails."
   (with-fd-status (st fd)
-    (values (st-mode st) (st-size st))))
+    (values (the fixnum (st-mode st)) (the fixnum (st-size st)))))
 
 (defun process-fd-mmap-or-read (program in-fd out-fd
                                 &key (threads (min 8 (ncpus)))

@@ -108,6 +108,8 @@ Returns (VALUES STDOUT-UB8-VECTOR EXIT-CODE)."
   (n2 0 :type fixnum)
   (regexp nil))
 
+;; The generated EQUALP method compares the CHARACTER slot generically.
+(declaim (sb-ext:muffle-conditions sb-ext:compiler-note))
 (defstruct (sed-cmd (:copier nil))
   (addr1 nil :type (or null sed-addr))
   (addr2 nil :type (or null sed-addr))
@@ -115,6 +117,7 @@ Returns (VALUES STDOUT-UB8-VECTOR EXIT-CODE)."
   (op #\Space :type character)
   (arg nil)                             ; subst-spec, y-spec, target index, text bytes, etc.
   (exit-code 0 :type fixnum))
+(declaim (sb-ext:unmuffle-conditions sb-ext:compiler-note))
 
 (defstruct (y-spec (:conc-name yspec-) (:copier nil))
   "Compiled transliteration table for y///."
@@ -217,7 +220,7 @@ Returns (VALUES STDOUT-UB8-VECTOR EXIT-CODE)."
 ;;; Script parser
 
 (defstruct (script-reader (:conc-name sr-) (:copier nil))
-  (text "" :type string)
+  (text "" :type simple-string)
   (pos 0 :type fixnum)
   (len 0 :type fixnum)
   (dialect :bre :type (member :bre :ere))
@@ -254,13 +257,17 @@ Returns (VALUES STDOUT-UB8-VECTOR EXIT-CODE)."
                while (and c (char/= c #\Newline))))
         (t (return))))))
 
+(declaim (ftype (function (t) (values (or null fixnum) &optional))
+                sr-read-uint))
 (defun sr-read-uint (sr)
   (let ((start (sr-pos sr)))
     (loop for ch = (sr-peek sr)
           while (and ch (char<= #\0 ch #\9))
           do (incf (sr-pos sr)))
     (when (> (sr-pos sr) start)
-      (parse-integer (sr-text sr) :start start :end (sr-pos sr)))))
+      (values (the fixnum
+                   (parse-integer (sr-text sr)
+                                  :start start :end (sr-pos sr)))))))
 
 (defun sr-read-delimited (sr delim &key (translate-n t) (brackets t) (keep-escapes t))
   "Read characters up to unescaped DELIM; returns the extracted string.
@@ -751,7 +758,8 @@ or a UB8-VECTOR for `e command'."
                          (and (>= (length text) 2)
                               (char= (char text 0) #\#)
                               (char= (char text 1) #\n))))
-         (sr (make-script-reader :text text :len (length text)
+         (sr (make-script-reader :text (coerce text 'simple-string)
+                                 :len (length text)
                                  :dialect dialect :posix posix :utf8 utf8
                                  :sandbox sandbox :line-delim line-delim))
          (cmds (make-array 16 :adjustable t :fill-pointer 0))

@@ -105,7 +105,9 @@ no bytes were copied and caller should fall back to userspace write(2)."
 EINTR and partial writes. Returns NIL on success or ERRNO."
   (declare (type fixnum fd count)
            (type sb-sys:system-area-pointer iov-sap)
-           (optimize (speed 3) (safety 0)))
+           (optimize (speed 3) (safety 0))
+           ;; The SAP is boxed at the full call to %WRITEV.
+           (sb-ext:muffle-conditions sb-ext:compiler-note))
   (let ((idx 0))
     (declare (type fixnum idx))
     (loop while (< idx count)
