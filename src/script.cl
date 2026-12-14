@@ -61,7 +61,7 @@
         finally (return nil)))
 
 (defun %run-shell-command (cmd-bytes)
-  "Execute CMD-BYTES via /bin/sh -c using consutils.common:spawn-process.
+  "Execute CMD-BYTES via /bin/sh -c using conslib.common:spawn-process.
 Returns (VALUES STDOUT-UB8-VECTOR EXIT-CODE)."
   (declare (type ub8-vector cmd-bytes)
            (sb-ext:muffle-conditions sb-ext:compiler-note))

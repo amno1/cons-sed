@@ -39,9 +39,9 @@
   :depends-on ("sb-posix"
                "sb-simd"
                "character-classes"
-               "consutils-common"
-               "consutils-io"
-               "consutils-pool"
+               "conslib-common"
+               "conslib-io"
+               "conslib-pool"
                "cons-rg")
   :components ((:module "src"
                 :serial t
@@ -56,7 +56,7 @@
   :author "Arthur Miller <arthur.miller@live.com>"
   :licence "GPLv3.0"
   :version "0.1.0"
-  :depends-on (:sed/api "sb-posix" "consutils-common" "consutils-io")
+  :depends-on (:sed/api "sb-posix" "conslib-common" "conslib-io")
   :build-operation program-op
   :build-pathname "bin/sed"
   :entry-point "sed::main"

@@ -23,7 +23,7 @@
 ;;   - `sed-subst-check-chunk': zero-allocation match existence pre-pass for -i.
 ;;   - `sed-patch-in-place-chunk': zero-copy equal-length literal patch for -i.
 ;;   - `sed-subst-sap-parallel': parallel chunking on line boundaries via
-;;     `consutils.pool:run-parallel' and ordered output via `consutils.io:full-write'.
+;;     `conslib.pool:run-parallel' and ordered output via `conslib.io:full-write'.
 
 ;;; Code:
 

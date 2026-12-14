@@ -21,7 +21,7 @@
 
 (defpackage #:sed.api
   (:use #:cl #:cons-rg)
-  (:import-from #:consutils.common
+  (:import-from #:conslib.common
    #:cstr
    #:cstring
    #:diag
@@ -50,11 +50,11 @@
    #:+exit-failure+
    #:+exit-success+
    #:+spawn-reset-signals+)
-  (:import-from #:consutils.io
+  (:import-from #:conslib.io
    #:full-write
    #:full-writev
    #:null-sap)
-  (:import-from #:consutils.pool
+  (:import-from #:conslib.pool
    #:checkout-workers
    #:dispatch-worker
    #:lease-worker-count

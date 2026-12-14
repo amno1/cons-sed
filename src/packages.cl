@@ -19,7 +19,7 @@
 (defpackage #:sed.cli
   (:nicknames #:sed)
   (:use #:cl #:sed.api)
-  (:import-from #:consutils.common
+  (:import-from #:conslib.common
    #:+s-ifmt+
    #:+s-iflnk+
    #:+s-ifreg+
@@ -46,11 +46,11 @@
    #:with-cli-args
    #:print-version-info
    #:with-help-and-version)
-  (:import-from #:consutils.io
+  (:import-from #:conslib.io
    #:full-write
    #:full-writev
    #:null-sap)
-  (:import-from #:consutils.pool
+  (:import-from #:conslib.pool
    #:ncpus
    #:run-parallel)
   (:export
