@@ -94,6 +94,21 @@
   (dolist (name (list *one* *two* (concatenate 'string *one* ".bak")))
     (when (probe-file name) (delete-file name))))
 
+(let ((text (lines (format nil "caf~a ~a~a~a abc123 ~a_x 9," (code-char 233)
+                           (code-char 26085) (code-char 26412)
+                           (code-char 35486) (code-char 252)))))
+  ;; Sets of character classes in UTF-8 have their own kernel.
+  (flet ((same (script wanted)
+           (check script (sed.api:sed-string script text) (lines wanted))))
+    (same "s/[[:alpha:]]\\+/<&>/g"
+          (format nil "<caf~a> <~a~a~a> <abc>123 <~a>_<x> 9,"
+                  (code-char 233) (code-char 26085) (code-char 26412)
+                  (code-char 35486) (code-char 252)))
+    (same "s/[^[:alpha:]]\\+/_/g"
+          (format nil "caf~a_~a~a~a_abc_~a_x_"
+                  (code-char 233) (code-char 26085) (code-char 26412)
+                  (code-char 35486) (code-char 252)))))
+
 (format t "~d checks, ~d failed~%" *checks* *failed*)
 (sb-ext:exit :code (if (zerop *failed*) 0 1))
 

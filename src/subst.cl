@@ -680,7 +680,7 @@ containing LINE-DELIM, return its UB8-VECTOR literal, else NIL."
 
 (defun sed-subst-utf8-syntax-chunk (spec cr in-sap chunk-start chunk-end slab registers)
   "Hybrid SIMD-ASCII / UTF-8-codepoint substitution for \\w+, \\W+, \\s+, \\S+
-in global non-quiet mode."
+and sets of character classes like [[:alpha:]]+, in global non-quiet mode."
   (declare (type subst-spec spec)
            (type charset-run cr)
            (type sb-sys:system-area-pointer in-sap)
@@ -695,13 +695,15 @@ in global non-quiet mode."
          (rep-ops (sspec-rep-ops spec))
          (wide (the (simple-array (unsigned-byte 8) (128)) (cr-lut-wide cr)))
          (ascii-lo (cr-ascii-lo cr))
-         (ascii-hi (cr-ascii-hi cr)))
+         (ascii-hi (cr-ascii-hi cr))
+         (class-mask (cr-class-mask cr)))
     (declare (type ub8-vector rep-bytes)
+             (type fixnum class-mask)
              (type fixnum rep-len)
              (type (unsigned-byte 8) rep0)
              (type simple-vector rep-ops)
              (type (unsigned-byte 64) ascii-lo ascii-hi)
-             (ignorable rep0 rep-ops wide))
+             (ignorable rep0 rep-ops wide class-mask))
     (macrolet
         ((gen-utf8-loop (syntax-mode rep-mode)
            (let* ((width (regex-simd-width 1))
@@ -755,7 +757,10 @@ in global non-quiet mode."
                           (:word ``(word-code-p ,cp))
                           (:not-word ``(not (word-code-p ,cp)))
                           (:space ``(space-code-p ,cp))
-                          (:not-space ``(not (space-code-p ,cp)))))
+                          (:not-space ``(not (space-code-p ,cp)))
+                          (:classes ``(charset-in-classes-p class-mask ,cp))
+                          (:not-classes
+                           ``(not (charset-in-classes-p class-mask ,cp)))))
                      (step-edges (base-pos edges-form)
                        `(let ((edges ,edges-form))
                           (declare (type (unsigned-byte 64) edges))
@@ -848,7 +853,9 @@ in global non-quiet mode."
               (:word      (gen-utf8-loop :word ,rep-mode))
               (:not-word  (gen-utf8-loop :not-word ,rep-mode))
               (:space     (gen-utf8-loop :space ,rep-mode))
-              (:not-space (gen-utf8-loop :not-space ,rep-mode)))))
+              (:not-space (gen-utf8-loop :not-space ,rep-mode))
+              (:classes   (gen-utf8-loop :classes ,rep-mode))
+              (:not-classes (gen-utf8-loop :not-classes ,rep-mode)))))
 
       (cond
         ((and (not dynamic-rep-p) (= rep-len 0)) (dispatch-syntax :empty))
