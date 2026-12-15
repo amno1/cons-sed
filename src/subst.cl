@@ -2544,7 +2544,6 @@ or the target line begins at/past END."
        (declare (type fixnum off rem))
        (if (or (plusp rem) (>= off end)) -1 off)))))
 
-;; TODO: the same, refactor into human readable code
 (defun %sed-step-filename-writev (sap len delim start step start-line out-fd
                                   filename-bytes release-mmap-p)
   "Zero-copy writev(2) single-pass fast path for non-quiet `start~step F`."
@@ -2573,26 +2572,41 @@ or the target line begins at/past END."
                 (iov-cnt 0)
                 (queued 0))
             (declare (type fixnum iov-cnt queued))
-            (flet ((flush-iov (done-pos)
-                     (declare (type fixnum done-pos))
-                     (when (plusp iov-cnt)
-                       (let ((werr (full-writev out-fd iov-sap iov-cnt)))
-                         (when werr
-                           (return-from %sed-step-filename-writev werr)))
-                       (setf iov-cnt 0
-                             queued 0)
-                       (when release-mmap-p
-                         (setf released-to
-                               (%release-mmap-prefix sap released-to done-pos)))))
-                   (push-iov (ptr nbytes)
-                     (declare (type sb-sys:system-area-pointer ptr)
-                              (type fixnum nbytes))
-                     (let ((off (ash iov-cnt 4)))
-                       (declare (type fixnum off))
-                       (setf (sb-sys:sap-ref-sap iov-sap off) ptr
-                             (sb-sys:sap-ref-64 iov-sap (+ off 8)) nbytes)
-                       (incf iov-cnt)
-                       (incf queued nbytes))))
+            (labels ((flush-iov (done-pos)
+                       (declare (type fixnum done-pos))
+                       (when (plusp iov-cnt)
+                         (let ((werr (full-writev out-fd iov-sap iov-cnt)))
+                           (when werr
+                             (return-from %sed-step-filename-writev werr)))
+                         (setf iov-cnt 0
+                               queued 0)
+                         (when release-mmap-p
+                           (setf released-to
+                                 (%release-mmap-prefix sap released-to done-pos)))))
+                     (push-iov (ptr nbytes)
+                       (declare (type sb-sys:system-area-pointer ptr)
+                                (type fixnum nbytes))
+                       (let ((off (ash iov-cnt 4)))
+                         (declare (type fixnum off))
+                         (setf (sb-sys:sap-ref-sap iov-sap off) ptr
+                               (sb-sys:sap-ref-64 iov-sap (+ off 8)) nbytes)
+                         (incf iov-cnt)
+                         (incf queued nbytes)))
+                     (copy-span (from to)
+                       ;; Queue SAP[FROM..TO) for writev.  A span that is big
+                       ;; is written at once, after what is queued before it.
+                       ;; Return a write errno, or NIL.
+                       (declare (type fixnum from to))
+                       (let ((n (- to from)))
+                         (declare (type fixnum n))
+                         (cond
+                           ((>= n flush-bytes)
+                            (flush-iov from)
+                            (%write-sap-streaming out-fd sap from to
+                                                  :release-mmap-p release-mmap-p))
+                           ((plusp n)
+                            (push-iov (sb-sys:sap+ sap from) n)
+                            nil)))))
               (declare (inline push-iov))
               (loop
                 (let ((next-pos (%skip-delims-sap sap pos len delim (- target lno))))
@@ -2601,32 +2615,20 @@ or the target line begins at/past END."
                     (return))
                   (setf pos next-pos
                         lno target)
-                  (let ((gap (- pos cursor)))
-                    (declare (type fixnum gap))
-                    (cond
-                      ((>= gap flush-bytes)
-                       (flush-iov cursor)
-                       (let ((werr (%write-sap-streaming out-fd sap cursor pos
-                                                         :release-mmap-p release-mmap-p)))
-                         (when werr (return-from %sed-step-filename-writev werr))))
-                      ((plusp gap)
-                       (push-iov (sb-sys:sap+ sap cursor) gap))))
+                  ;; The lines up to the target line, then the file name.
+                  (let ((werr (copy-span cursor pos)))
+                    (when werr
+                      (return-from %sed-step-filename-writev werr)))
                   (setf cursor pos)
                   (push-iov fsap fline-len)
                   (when (or (>= iov-cnt (- max-iov 2))
                             (>= queued flush-bytes))
                     (flush-iov cursor))
                   (incf target step)))
-              (let ((tail (- len cursor)))
-                (declare (type fixnum tail))
-                (cond
-                  ((>= tail flush-bytes)
-                   (flush-iov cursor)
-                   (return-from %sed-step-filename-writev
-                     (%write-sap-streaming out-fd sap cursor len
-                                           :release-mmap-p release-mmap-p)))
-                  ((plusp tail)
-                   (push-iov (sb-sys:sap+ sap cursor) tail))))
+              ;; The lines after the last target line.
+              (let ((werr (copy-span cursor len)))
+                (when werr
+                  (return-from %sed-step-filename-writev werr)))
               (flush-iov len)
               nil)))))))
 
@@ -2777,7 +2779,6 @@ or the target line begins at/past END."
         (when werr (return-from %step-fn-emit-block werr)))))
   nil)
 
-;; todo: refactor this one too
 (defun %sed-step-filename-mmap-parallel (sap len delim start step start-line out-fd
                                          filename-bytes threads release-mmap-p)
   "Single-pass parallel 1 MiB block-counter overlapped with zero-copy writev(2)
@@ -2826,48 +2827,61 @@ for non-quiet `start~step F`. Zero slab copy, bounded 8 MiB worker lookahead."
                      (aref st +sf-pending+) (if (= init-target start-line) 1 0))
                (sb-alien:with-alien ((iov (array sb-alien:unsigned-char #.(* 512 16))))
                  (let ((iov-sap (sb-alien:alien-sap iov)))
-                   (unwind-protect
-                        (progn
-                          (dotimes (w (min nblocks k))
-                            (dispatch-worker
-                             lease w
-                             (lambda (buf-sap)
-                               (declare (ignore buf-sap))
-                               (let ((ok nil))
-                                 (unwind-protect
-                                      (progn
-                                        (%step-fn-worker-loop sap len blk nblocks delim
-                                                              lookahead counts ready ctrl)
-                                        (setf ok t))
-                                   (unless ok
-                                     (setf (svref ctrl 2) 2))))))
-                            (setf dispatched-p t))
-                          (dotimes (b nblocks)
-                            (unless (%step-fn-wait-block ready ctrl b)
-                              (return))
-                            (let* ((cs (* b blk))
-                                   (ce (min len (+ cs blk)))
-                                   (werr (%step-fn-emit-block
-                                          out-fd sap cs ce (aref counts b) delim step
-                                          start-line fsap fline-len iov-sap st ctrl
-                                          release-mmap-p flush-bytes)))
-                              (when werr
-                                (setf write-err werr)
-                                (return)))
-                            (setf (svref ctrl 1) (1+ b)))
-                          (unless write-err
-                            (let ((werr (%step-fn-flush-iov
-                                         out-fd sap iov-sap st ctrl release-mmap-p len)))
-                              (when werr
-                                (setf write-err werr))))
-                          (setf (svref ctrl 2) 1)
-                          (let ((err (wait-lease lease)))
-                            (setf drained-p t)
-                            (when err (error err)))
-                          write-err)
-                     (when (and dispatched-p (not drained-p))
-                       (setf (svref ctrl 2) 1)
-                       (ignore-errors (wait-lease lease)))))))))
+                   (labels ((start-block-counters ()
+                              ;; The workers count the delimiters of each block
+                              ;; ahead of the writer, which waits for them.
+                              (dotimes (w (min nblocks k))
+                                (dispatch-worker
+                                 lease w
+                                 (lambda (buf-sap)
+                                   (declare (ignore buf-sap))
+                                   (let ((ok nil))
+                                     (unwind-protect
+                                          (progn
+                                            (%step-fn-worker-loop
+                                             sap len blk nblocks delim lookahead
+                                             counts ready ctrl)
+                                            (setf ok t))
+                                       (unless ok
+                                         (setf (svref ctrl 2) 2))))))
+                                (setf dispatched-p t)))
+                            (emit-blocks ()
+                              ;; Write the blocks in order.  Stop at a write
+                              ;; error or when a worker failed.
+                              (dotimes (b nblocks)
+                                (unless (%step-fn-wait-block ready ctrl b)
+                                  (return))
+                                (let* ((cs (* b blk))
+                                       (ce (min len (+ cs blk)))
+                                       (werr (%step-fn-emit-block
+                                              out-fd sap cs ce (aref counts b)
+                                              delim step start-line fsap fline-len
+                                              iov-sap st ctrl release-mmap-p
+                                              flush-bytes)))
+                                  (when werr
+                                    (setf write-err werr)
+                                    (return)))
+                                (setf (svref ctrl 1) (1+ b))))
+                            (flush-rest ()
+                              (unless write-err
+                                (let ((werr (%step-fn-flush-iov
+                                             out-fd sap iov-sap st ctrl
+                                             release-mmap-p len)))
+                                  (when werr
+                                    (setf write-err werr))))))
+                     (unwind-protect
+                          (progn
+                            (start-block-counters)
+                            (emit-blocks)
+                            (flush-rest)
+                            (setf (svref ctrl 2) 1)
+                            (let ((err (wait-lease lease)))
+                              (setf drained-p t)
+                              (when err (error err)))
+                            write-err)
+                       (when (and dispatched-p (not drained-p))
+                         (setf (svref ctrl 2) 1)
+                         (ignore-errors (wait-lease lease))))))))))
       (release-workers lease))))
 
 ;; TODO: refactor
