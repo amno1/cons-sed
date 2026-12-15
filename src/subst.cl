@@ -1944,8 +1944,8 @@ write ordered output to OUT-FD.  Returns NIL on success or an errno on write fai
                             :release-mmap-p release-mmap-p))
 
 ;;; Fast filter path (/pat/d and -n '/pat/p')
-(declaim (inline %filter-keep-rest))
-(defun %filter-keep-rest (out-slab sap start end copy-start)
+(declaim (inline %slab-keep-rest))
+(defun %slab-keep-rest (out-slab sap start end copy-start)
   "Keep SAP[COPY-START..END) in OUT-SLAB after the lines before it were
 dropped.  When nothing was dropped from START, pass the whole range through."
   (declare (type out-slab out-slab)
@@ -1999,7 +1999,7 @@ searching the bytes with SIMD."
                      (slab-append-sap out-slab sap pos line-start)))
                (setf pos rec-end)))
     (unless keep-matching-p
-      (%filter-keep-rest out-slab sap start end pos))))
+      (%slab-keep-rest out-slab sap start end pos))))
 
 (defun %filter-chunk-prefiltered (regexp pf keep-matching-p sap start end out-slab
                                   regs)
@@ -2067,7 +2067,7 @@ candidate with SIMD, then match only the line of the candidate."
                         (setf copy-start rec-end))))
                    (setf pos rec-end)))))
     (unless keep-matching-p
-      (%filter-keep-rest out-slab sap start end copy-start))))
+      (%slab-keep-rest out-slab sap start end copy-start))))
 
 (defun %filter-chunk-by-line (regexp keep-matching-p sap start end out-slab regs)
   "Filter SAP[START..END) with REGEXP by matching each line in turn."
@@ -2093,7 +2093,7 @@ candidate with SIMD, then match only the line of the candidate."
                  (slab-append-sap out-slab sap copy-start pos))
                (setf copy-start rec-end))
              (setf pos rec-end))
-    (%filter-keep-rest out-slab sap start end copy-start)))
+    (%slab-keep-rest out-slab sap start end copy-start)))
 
 (defun sed-filter-chunk (regexp keep-matching-p sap start end out-slab regs)
   "Filter lines in SAP[START..END) matching REGEXP, appending kept lines to OUT-SLAB."
@@ -3256,20 +3256,29 @@ and `start~step F`."
             :bandwidth-bound-p (not (null (pure-literal-p regexp (re-line-delim regexp))))))
       (ignore-errors (sb-posix:close wfd)))))
 
-;; TODO: refactor
-(defun sed-subst-write-chunk (spec in-sap cs ce slab aux-slab regs)
-  "Execute `s///w file` over line-aligned SAP[CS..CE), writing transformed
-output to SLAB and matched substituted lines to AUX-SLAB."
+;;; The chunk functions for `s///w file`.  Each line that the substitution
+;;; changes is written to AUX-SLAB, which goes to the file, and copied to SLAB
+;;; unless the command is quiet and has no p flag.
+
+(declaim (inline %copy-changed-line))
+(defun %copy-changed-line (spec slab aux-slab from)
+  "Copy what was written to AUX-SLAB since offset FROM to SLAB, if the command
+prints the lines it changes."
+  (declare (type subst-spec spec)
+           (type out-slab slab aux-slab)
+           (type fixnum from))
+  (when (or (not (sspec-quiet-p spec)) (sspec-print-p spec))
+    (slab-append-u8-slice slab (slab-buf aux-slab) from (slab-len aux-slab))))
+
+(defun %subst-write-chunk-literal (spec in-sap cs ce slab aux-slab regs)
+  "The chunk of `s///w file` for a plain string pattern: find it with SIMD."
   (declare (type subst-spec spec)
            (type sb-sys:system-area-pointer in-sap)
            (type fixnum cs ce)
            (type out-slab slab aux-slab)
            (type fixnum-vector regs)
            (optimize (speed 3) (safety 0)))
-  (when (>= cs ce)
-    (return-from sed-subst-write-chunk nil))
   (let* ((regexp (sspec-regexp spec))
-         (cr (sspec-charset-run spec))
          (literal (sspec-literal spec))
          (pat-len (length literal))
          (rare-a (sspec-rare-a spec))
@@ -3280,136 +3289,159 @@ output to SLAB and matched substituted lines to AUX-SLAB."
          (dynamic-rep-p (sspec-dynamic-rep-p spec))
          (global-p (sspec-global-p spec))
          (quiet-p (sspec-quiet-p spec))
-         (emit-out-match-p (or (not quiet-p) (sspec-print-p spec)))
          (delim (sspec-line-delim spec))
          (utf8 (and regexp (re-utf8 regexp)))
-         (lit-fast-p (and (not (sspec-regex-p spec)) (null cr))))
+         (pos cs)
+         (cursor cs)
+         (lit-limit (if (= pat-len 1) ce (- (+ ce 1) pat-len))))
     (declare (type ub8-vector literal rep-bytes)
-             (type fixnum pat-len rare-a rare-b)
+             (type fixnum pat-len rare-a rare-b pos cursor lit-limit)
              (type (unsigned-byte 8) delim))
-    (flet ((emit-line-copy (w0)
-             (declare (type fixnum w0))
-             (when emit-out-match-p
-               (slab-append-u8-slice slab (slab-buf aux-slab) w0 (slab-len aux-slab)))))
-      (cond
-        (lit-fast-p
-         (let ((pos cs)
-               (cursor cs)
-               (lit-limit (if (= pat-len 1) ce (- (+ ce 1) pat-len))))
-           (declare (type fixnum pos cursor lit-limit))
-           (macrolet ((find-lit (from limit)
-                        `(if (= pat-len 1)
-                             (let ((b0 (aref literal 0)))
-                               (declare (type (unsigned-byte 8) b0))
-                               (if (and case-fold (<= 97 b0 122))
-                                   (simd-find-bytes2-u8-sap-forward
-                                    in-sap ,from ,limit b0 (- b0 32))
-                                   (simd-find-u8-sap-forward in-sap ,from ,limit b0)))
-                             (simd-find-literal-sap-forward
-                              in-sap ,from ,limit literal rare-a rare-b case-fold)))
-                      (emit-rep-aux (ms me)
-                        `(if dynamic-rep-p
-                             (progn
-                               (setf (aref regs 0) ,ms
-                                     (aref regs 1) ,me)
-                               (emit-replacement aux-slab in-sap rep-ops regs utf8))
-                             (slab-append-u8 aux-slab rep-bytes))))
-             (loop
-               (let ((hit (if (< pos lit-limit) (find-lit pos lit-limit) -1)))
-                 (declare (type fixnum hit))
-                 (when (< hit 0)
-                   (unless quiet-p
-                     (if (= cursor cs)
-                         (slab-set-passthrough slab in-sap cs ce)
-                         (slab-append-sap slab in-sap cursor ce)))
-                   (return))
-                 (let* ((after (+ hit pat-len))
-                        (prev-nl (simd-find-u8-sap-backward in-sap pos hit delim))
+    (macrolet ((find-lit (from limit)
+                 `(if (= pat-len 1)
+                      (let ((b0 (aref literal 0)))
+                        (declare (type (unsigned-byte 8) b0))
+                        (if (and case-fold (<= 97 b0 122))
+                            (simd-find-bytes2-u8-sap-forward
+                             in-sap ,from ,limit b0 (- b0 32))
+                            (simd-find-u8-sap-forward in-sap ,from ,limit b0)))
+                      (simd-find-literal-sap-forward
+                       in-sap ,from ,limit literal rare-a rare-b case-fold)))
+               (emit-replacement-to-aux (ms me)
+                 `(if dynamic-rep-p
+                      (progn
+                        (setf (aref regs 0) ,ms
+                              (aref regs 1) ,me)
+                        (emit-replacement aux-slab in-sap rep-ops regs utf8))
+                      (slab-append-u8 aux-slab rep-bytes))))
+      (loop
+        (let ((hit (if (< pos lit-limit) (find-lit pos lit-limit) -1)))
+          (declare (type fixnum hit))
+          (when (< hit 0)
+            (unless quiet-p
+              (%slab-keep-rest slab in-sap cs ce cursor))
+            (return))
+          ;; The line with the match, as LS..LE.  The text after the match
+          ;; ends at LCE, before the delimiter.
+          (let* ((after (+ hit pat-len))
+                 (prev-nl (simd-find-u8-sap-backward in-sap pos hit delim))
+                 (ls (if (< prev-nl 0) pos (1+ prev-nl)))
+                 (nl (simd-find-u8-sap-forward in-sap after ce delim))
+                 (lce (if (< nl 0) ce nl))
+                 (le (if (< nl 0) ce (1+ nl)))
+                 (w0 (slab-len aux-slab)))
+            (declare (type fixnum after prev-nl ls nl lce le w0))
+            (unless quiet-p
+              (when (> ls cursor)
+                (slab-append-sap slab in-sap cursor ls)))
+            ;; Write the changed line to AUX-SLAB, then copy it to SLAB.
+            (slab-append-sap aux-slab in-sap ls hit)
+            (emit-replacement-to-aux hit after)
+            (let ((lcur after))
+              (declare (type fixnum lcur))
+              (when global-p
+                (let ((llim (if (= pat-len 1) lce (- (+ lce 1) pat-len))))
+                  (declare (type fixnum llim))
+                  (loop while (< lcur llim)
+                        for nh of-type fixnum = (find-lit lcur llim)
+                        while (>= nh 0)
+                        do (let ((na (+ nh pat-len)))
+                             (declare (type fixnum na))
+                             (slab-append-sap aux-slab in-sap lcur nh)
+                             (emit-replacement-to-aux nh na)
+                             (setf lcur na)))))
+              (slab-append-sap aux-slab in-sap lcur le))
+            (%copy-changed-line spec slab aux-slab w0)
+            (setf cursor le
+                  pos le)))))))
+
+(defun %subst-write-chunk-regexp (spec in-sap cs ce slab aux-slab regs)
+  "The chunk of `s///w file` for a regexp or a character class run.  With a
+prefilter, find the candidate lines with SIMD and match only those."
+  (declare (type subst-spec spec)
+           (type sb-sys:system-area-pointer in-sap)
+           (type fixnum cs ce)
+           (type out-slab slab aux-slab)
+           (type fixnum-vector regs)
+           (optimize (speed 3) (safety 0)))
+  (let* ((re (sspec-regexp spec))
+         (cr (sspec-charset-run spec))
+         (quiet-p (sspec-quiet-p spec))
+         (delim (sspec-line-delim spec))
+         (pf (and re (re-prefilter re)))
+         (has-pf (and re (null cr)
+                      (not (re-can-be-null re))
+                      pf (not (eq (pf-kind pf) :none))))
+         (pos cs)
+         (cursor cs))
+    (declare (type (unsigned-byte 8) delim)
+             (type fixnum pos cursor))
+    (labels ((change-line (ls le)
+               ;; Substitute in the line LS..LE, and keep what lies between
+               ;; the last change and this line.
+               (declare (type fixnum ls le))
+               (let ((w0 (slab-len aux-slab)))
+                 (declare (type fixnum w0))
+                 (unless quiet-p
+                   (when (> ls cursor)
+                     (slab-append-sap slab in-sap cursor ls)))
+                 (sed-subst-chunk spec in-sap ls le aux-slab regs)
+                 (%copy-changed-line spec slab aux-slab w0)
+                 (setf cursor le)))
+             (visit-candidate-line ()
+               ;; Return NIL when no candidate line is left.
+               (let ((cand (prefilter-candidate-sap re in-sap pos ce cs ce ce)))
+                 (declare (type fixnum cand))
+                 (when (or (< cand 0) (>= cand ce))
+                   (return-from visit-candidate-line nil))
+                 (let* ((prev-nl (if (= cand pos)
+                                     -1
+                                     (simd-find-u8-sap-backward in-sap pos cand delim)))
                         (ls (if (< prev-nl 0) pos (1+ prev-nl)))
-                        (nl (simd-find-u8-sap-forward in-sap after ce delim))
+                        (nl (simd-find-u8-sap-forward in-sap cand ce delim))
                         (lce (if (< nl 0) ce nl))
-                        (le (if (< nl 0) ce (1+ nl)))
-                        (w0 (slab-len aux-slab)))
-                   (declare (type fixnum after prev-nl ls nl lce le w0))
-                   (unless quiet-p
-                     (when (> ls cursor)
-                       (slab-append-sap slab in-sap cursor ls)))
-                   (slab-append-sap aux-slab in-sap ls hit)
-                   (emit-rep-aux hit after)
-                   (let ((lcur after))
-                     (declare (type fixnum lcur))
-                     (when global-p
-                       (let ((llim (if (= pat-len 1) lce (- (+ lce 1) pat-len))))
-                         (declare (type fixnum llim))
-                         (loop while (< lcur llim)
-                               for nh of-type fixnum = (find-lit lcur llim)
-                               while (>= nh 0)
-                               do (let ((na (+ nh pat-len)))
-                                    (declare (type fixnum na))
-                                    (slab-append-sap aux-slab in-sap lcur nh)
-                                    (emit-rep-aux nh na)
-                                    (setf lcur na)))))
-                     (slab-append-sap aux-slab in-sap lcur le))
-                   (emit-line-copy w0)
-                   (setf cursor le pos le)))))))
-        (t
-         (let* ((re regexp)
-                (pf (and re (re-prefilter re)))
-                (has-pf (and re (null cr)
-                             (not (re-can-be-null re))
-                             pf (not (eq (pf-kind pf) :none))))
-                (pos cs)
-                (cursor cs))
-           (declare (type fixnum pos cursor))
-           (loop while (< pos ce)
-                 do (if has-pf
-                        (let ((cand (prefilter-candidate-sap re in-sap pos ce cs ce ce)))
-                          (declare (type fixnum cand))
-                          (when (or (< cand 0) (>= cand ce))
-                            (return))
-                          (let* ((prev-nl (if (= cand pos)
-                                              -1
-                                              (simd-find-u8-sap-backward in-sap pos cand delim)))
-                                 (ls (if (< prev-nl 0) pos (1+ prev-nl)))
-                                 (nl (simd-find-u8-sap-forward in-sap cand ce delim))
-                                 (lce (if (< nl 0) ce nl))
-                                 (le (if (< nl 0) ce (1+ nl))))
-                            (declare (type fixnum prev-nl ls nl lce le))
-                            (if (search-sap re in-sap (min cand lce) lce ls lce lce regs)
-                                (let ((w0 (slab-len aux-slab)))
-                                  (declare (type fixnum w0))
-                                  (unless quiet-p
-                                    (when (> ls cursor)
-                                      (slab-append-sap slab in-sap cursor ls)))
-                                  (sed-subst-chunk spec in-sap ls le aux-slab regs)
-                                  (emit-line-copy w0)
-                                  (setf cursor le pos le))
-                                (setf pos le))))
-                        (let* ((nl (simd-find-u8-sap-forward in-sap pos ce delim))
-                               (lce (if (< nl 0) ce nl))
-                               (le (if (< nl 0) ce (1+ nl)))
-                               (matched (if (and cr (null (cr-utf8-syntax cr)))
-                                            (>= (simd-find-charset-run-start-sap
-                                                 in-sap pos lce cr)
-                                                0)
-                                            (and re
-                                                 (search-sap re in-sap pos lce
-                                                             pos lce lce regs)))))
-                          (declare (type fixnum nl lce le))
-                          (when matched
-                            (let ((w0 (slab-len aux-slab)))
-                              (declare (type fixnum w0))
-                              (unless quiet-p
-                                (when (> pos cursor)
-                                  (slab-append-sap slab in-sap cursor pos)))
-                              (sed-subst-chunk spec in-sap pos le aux-slab regs)
-                              (emit-line-copy w0)
-                              (setf cursor le)))
-                          (setf pos le))))
-           (unless quiet-p
-             (if (= cursor cs)
-                 (slab-set-passthrough slab in-sap cs ce)
-                 (slab-append-sap slab in-sap cursor ce)))))))))
+                        (le (if (< nl 0) ce (1+ nl))))
+                   (declare (type fixnum prev-nl ls nl lce le))
+                   (when (search-sap re in-sap (min cand lce) lce ls lce lce regs)
+                     (change-line ls le))
+                   (setf pos le)
+                   t)))
+             (visit-line ()
+               (let* ((nl (simd-find-u8-sap-forward in-sap pos ce delim))
+                      (lce (if (< nl 0) ce nl))
+                      (le (if (< nl 0) ce (1+ nl)))
+                      (matched (if (and cr (null (cr-utf8-syntax cr)))
+                                   (>= (simd-find-charset-run-start-sap
+                                        in-sap pos lce cr)
+                                       0)
+                                   (and re
+                                        (search-sap re in-sap pos lce
+                                                    pos lce lce regs)))))
+                 (declare (type fixnum nl lce le))
+                 (when matched
+                   (change-line pos le))
+                 (setf pos le))))
+      (loop while (< pos ce)
+            do (if has-pf
+                   (unless (visit-candidate-line)
+                     (return))
+                   (visit-line)))
+      (unless quiet-p
+        (%slab-keep-rest slab in-sap cs ce cursor)))))
+
+(defun sed-subst-write-chunk (spec in-sap cs ce slab aux-slab regs)
+  "Execute `s///w file` over line-aligned SAP[CS..CE), writing transformed
+output to SLAB and matched substituted lines to AUX-SLAB."
+  (declare (type subst-spec spec)
+           (type sb-sys:system-area-pointer in-sap)
+           (type fixnum cs ce)
+           (type out-slab slab aux-slab)
+           (type fixnum-vector regs)
+           (optimize (speed 3) (safety 0)))
+  (when (< cs ce)
+    (if (and (not (sspec-regex-p spec)) (null (sspec-charset-run spec)))
+        (%subst-write-chunk-literal spec in-sap cs ce slab aux-slab regs)
+        (%subst-write-chunk-regexp spec in-sap cs ce slab aux-slab regs))))
 
 (defun sed-subst-write-sap (spec sap len out-fd
                             &key (threads (min 8 (ncpus)))
