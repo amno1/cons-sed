@@ -1582,9 +1582,9 @@ Returns the number of replacements applied."
 ;;; Parallel line-snapped chunking over mmap'd or contiguous SAP
 
 (defun compute-line-chunks (sap total-end nchunks delim &key (start 0))
-  "Partition SAP[START..TOTAL-END) into line-delimited (START . END) pairs.
-For large inputs uses adaptive 1 MiB chunks stepping down to 256 KiB in the
-final 4 MiB so trailing work steals finish without head-of-line stalls."
+  "Partition SAP[START..TOTAL-END) into line-delimited (START . END) pairs."
+;; For large inputs uses adaptive 1 MiB chunks stepping down to 256 KiB in the
+;; final 4 MiB so trailing work steals finish without head-of-line stalls.
   (declare (type sb-sys:system-area-pointer sap)
            (type fixnum start total-end nchunks)
            (type (unsigned-byte 8) delim))
@@ -1727,6 +1727,9 @@ strictly before DONE-END. Returns updated RELEASED-TO."
              (setf (svref state +q-waiting-workers+)
                    (1- (the fixnum (svref state +q-waiting-workers+)))))))))))
 
+;; TODO: This looks redicolous. Refactore into smaller inlined helpers or labels
+;; What is "wave-chunks" by the way?
+;; Can we do this without duplicate mutexes? Atomics?
 (defun %run-wave-chunks (sap start total-end delim threads out-fd worker-init chunk-fn
                          &key release-mmap-p bandwidth-bound-p pre-chunks aux-out-fd
                               (slab-init-cap +wave-slab-init-bytes+) max-workers)
@@ -1920,7 +1923,7 @@ write ordered output to OUT-FD.  Returns NIL on success or an errno on write fai
                             :release-mmap-p release-mmap-p))
 
 ;;; Fast filter path (/pat/d and -n '/pat/p')
-
+;; TODO: the same as the above, refactor
 (defun sed-filter-chunk (regexp keep-matching-p sap start end out-slab regs)
   "Filter lines in SAP[START..END) matching REGEXP, appending kept lines to OUT-SLAB."
   (declare (type compiled-regexp regexp)
@@ -2226,9 +2229,10 @@ Returns (VALUES OFFSET REMAINING-COUNT)."
       (values off1 (max off1 off2)))))
 
 (defun %write-sap-streaming (out-fd sap start end &key release-mmap-p in-fd)
-  "Write SAP[START..END) to OUT-FD. Uses copy_file_range(2) when IN-FD is given
-and supported, a single full-write when RELEASE-MMAP-P is nil, or 2 MiB chunks
-with MADV_DONTNEED when RELEASE-MMAP-P is true."
+  "Write SAP[START..END) to OUT-FD."
+;; Uses copy_file_range(2) when IN-FD is given
+;; and supported, a single full-write when RELEASE-MMAP-P is nil, or 2 MiB chunks
+;; with MADV_DONTNEED when RELEASE-MMAP-P is true.
   (declare (type fixnum out-fd start end)
            (type sb-sys:system-area-pointer sap)
            (sb-ext:muffle-conditions sb-ext:compiler-note))
@@ -2348,6 +2352,7 @@ and streams the untouched last line when LAST-FILE-P is true."
     (when (< split len)
       (%write-sap-streaming out-fd sap split len :release-mmap-p release-mmap-p))))
 
+;; TODO: the same, refactor this into something more readable by humans
 (defun sed-quit-regex-sap (regexp sap len out-fd
                            &key (threads (ncpus)) quiet-p quit-before-p release-mmap-p)
   "Execute `/re/q` (or `/re/Q` when QUIT-BEFORE-P) in parallel.
@@ -2464,6 +2469,7 @@ or the target line begins at/past END."
        (declare (type fixnum off rem))
        (if (or (plusp rem) (>= off end)) -1 off)))))
 
+;; TODO: the same, refactor into human readable code
 (defun %sed-step-filename-writev (sap len delim start step start-line out-fd
                                   filename-bytes release-mmap-p)
   "Zero-copy writev(2) single-pass fast path for non-quiet `start~step F`."
@@ -2696,6 +2702,7 @@ or the target line begins at/past END."
         (when werr (return-from %step-fn-emit-block werr)))))
   nil)
 
+;; todo: refactor this one too
 (defun %sed-step-filename-mmap-parallel (sap len delim start step start-line out-fd
                                          filename-bytes threads release-mmap-p)
   "Single-pass parallel 1 MiB block-counter overlapped with zero-copy writev(2)
@@ -2788,6 +2795,7 @@ for non-quiet `start~step F`. Zero slab copy, bounded 8 MiB worker lookahead."
                        (ignore-errors (wait-lease lease)))))))))
       (release-workers lease))))
 
+;; TODO: refactor
 (defun %sed-step-small-span (in-sap cs ce delim start step lno slab
                              &optional out-fd (flush-at (* 1024 1024)) release-mmap-p)
   "Single-loop SIMD bitmask extractor for `-n start~step p` with small STEP (<= 32)."
@@ -2893,6 +2901,8 @@ for non-quiet `start~step F`. Zero slab copy, bounded 8 MiB worker lookahead."
     (declare (type fixnum target pos cursor))
     (if filename-bytes
         (let ((fbytes (the ub8-vector filename-bytes)))
+          ;; TODO: this looks very similar to loop below in this same function -
+          ;; can we refactor that into an inline function or a label?
           (loop
             (let ((next-pos (%skip-delims-sap in-sap pos ce delim (- target lno))))
               (declare (type fixnum next-pos))
@@ -2926,6 +2936,7 @@ for non-quiet `start~step F`. Zero slab copy, bounded 8 MiB worker lookahead."
               (when (>= pos ce)
                 (return))))))))
 
+;; TODO: refactor
 (defun %sed-step-serial (sap len delim start step start-line out-fd
                          filename-bytes quiet-p release-mmap-p)
   "Single-pass step executor: writev for large-step F, SIMD bitmask for small-step p,
@@ -3142,6 +3153,7 @@ and `start~step F`."
             :bandwidth-bound-p (not (null (pure-literal-p regexp (re-line-delim regexp))))))
       (ignore-errors (sb-posix:close wfd)))))
 
+;; TODO: refactor
 (defun sed-subst-write-chunk (spec in-sap cs ce slab aux-slab regs)
   "Execute `s///w file` over line-aligned SAP[CS..CE), writing transformed
 output to SLAB and matched substituted lines to AUX-SLAB."
