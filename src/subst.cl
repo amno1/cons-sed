@@ -86,7 +86,24 @@
     (declare (type fixnum n))
     (when (plusp n)
       (slab-ensure slab n)
-      (sb-kernel:copy-ub8-from-system-area sap start (slab-buf slab) (slab-len slab) n)
+      (let ((dst (slab-buf slab))
+            (at (slab-len slab)))
+        (declare (type ub8-vector dst) (type fixnum at))
+        (cond
+          ;; Most pieces are short, and the library call costs more than
+          ;; the copy.
+          ((< n 8)
+           (dotimes (i n)
+             (setf (aref dst (+ at i)) (sb-sys:sap-ref-8 sap (+ start i)))))
+          ((<= n 16)
+           (sb-sys:with-pinned-objects (dst)
+             (let ((to (sb-sys:vector-sap dst)))
+               (setf (sb-sys:sap-ref-64 to at)
+                     (sb-sys:sap-ref-64 sap start)
+                     (sb-sys:sap-ref-64 to (+ at (- n 8)))
+                     (sb-sys:sap-ref-64 sap (+ start (- n 8)))))))
+          (t
+           (sb-kernel:copy-ub8-from-system-area sap start dst at n))))
       (incf (slab-len slab) n))))
 
 (defun slab-set-passthrough (slab sap start end)
