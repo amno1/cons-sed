@@ -102,8 +102,20 @@ no bytes were copied and caller should fall back to userspace write(2)."
 (define-condition sed-script-error (error)
   ((message :initarg :message
             :initform "invalid command"
-            :reader sed-script-error-message))
-  (:report (lambda (c s) (write-string (sed-script-error-message c) s))))
+            :reader sed-script-error-message)
+   (location :initarg :location
+             :initform nil
+             :accessor sed-script-error-location
+             :documentation "Where in the script, like GNU sed says it.")
+   (status :initarg :status
+           :initform 1
+           :reader sed-script-error-status
+           :documentation "Exit status for the error."))
+  (:report (lambda (c s)
+             (let ((where (sed-script-error-location c)))
+               (when where
+                 (format s "~a: " where))
+               (write-string (sed-script-error-message c) s)))))
 
 (defstruct (sed-config (:copier nil))
   "Configuration for a sed invocation."

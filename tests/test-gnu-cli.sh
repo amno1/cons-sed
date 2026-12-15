@@ -183,11 +183,11 @@ check C oneline.txt -n '1p;$p'
 check C oneline.txt '$!d'
 check C oneline.txt '$!s/single/NO/'
 check C sample.txt 'v 4.0; s/alpha/ALPHA/'
-check_err C sample.txt 'v 99.0'
+check C sample.txt 'v 99.0'
 check C sample.txt '1e echo hi'
 check C sample.txt '1s/.*/echo replaced/e'
-check_err C sample.txt --sandbox '1e echo hi'
-check_err C sample.txt --posix '0,/alpha/p'
+check C sample.txt --sandbox '1e echo hi'
+check C sample.txt --posix '0,/alpha/p'
 
 check_w() {
   local extra=$1 expr=$2
@@ -238,6 +238,27 @@ for e in 's/[[:punct:]]/X/' 's/[[:punct:]]/X/g' 's/\W/X/' 's/\W+/X/g' \
          's/[[:lower:]]/X/' 's/[^[:alpha:]]/X/g'; do
   check C.UTF-8 classes.txt -E "$e"
 done
+
+# Numeric escapes, in the replacement and in the regexp.
+for e in 's/a/\x41/' 's/a/\o101/' 's/a/\d066/' 's/a/\cA/' 's/a/\x4/' \
+         's/a/[\a\f\r\v]/' 's/\x61/X/' 's/\x5e/X/' 's/\x2e/X/g' \
+         's/a/\x26/' 's/a/\xg/'; do
+  check C sample.txt "$e"
+done
+
+# Error messages: what GNU says, and where in the script.
+for e in 'k' 's/a' 's/a/b' 's/a/b/q' 's/a/b/gg' 's/a/b/pp' 's/a/b/2 3' \
+         's/a/b/0' '}' '{' '{p' 'y/abc/xy/' 'y/a/b' 'a' ':' 'r' 'w' '3,' \
+         ',3' '/a' '/a/,' '0p' '0,5p' 'p;;p x' 'dp' '5,2!!p' 's/\(a/b/' \
+         's/a\)/b/' 's/a/\1/' 's/\(a\)/\2/' 's/a\{2/b/' 'p extra' \
+         '= x' 'l abc' '{p}x' 's/a/b/ w' 'y/a/b/x' '1,p' '/x/I,p' 'b foo' \
+         'v 9.9' '\ppp'; do
+  check C sample.txt "$e"
+done
+check C sample.txt -e p -e k
+printf 'p\nk\n' > bad.sed
+check C sample.txt -f bad.sed
+check C sample.txt -e p -f bad.sed
 
 out=$("$BIN/sed" --version); rc=$?
 [ "$rc" = 0 ] && [[ "$out" == sed* ]] && pass=$((pass + 1)) || {

@@ -158,6 +158,8 @@
    ;; Script compiler & execution
    #:sed-script-error
    #:sed-script-error-message
+   #:sed-script-error-location
+   #:sed-script-error-status
    #:sed-program
    #:sed-program-fast-subst
    #:sed-program-fast-kind

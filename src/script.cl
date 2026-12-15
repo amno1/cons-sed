@@ -204,18 +204,53 @@ Returns (VALUES STDOUT-UB8-VECTOR EXIT-CODE)."
                    :message (format nil "couldn't open file ~a: ~a" path e)))))))
 
 (defun combine-script-sources (sources &optional (utf8 t))
-  "Combine ordered (:expr . str) / (:file . path) SOURCES into one string."
+  "Combine ordered (:expr . str) / (:file . path) SOURCES into one string.
+The second value lists (START KIND LABEL TEXT) for each source, where LABEL is
+the expression number or the file name, to say where an error happened."
   ;; Joins arbitrary script fragments.
   (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
-  (with-output-to-string (out)
-    (loop for (kind . val) in sources
-          for text = (ecase kind
-                       (:expr val)
-                       (:file (%read-script-file val utf8)))
-          do (write-string text out)
-             (when (and (plusp (length text))
-                        (char/= (char text (1- (length text))) #\Newline))
-               (write-char #\Newline out)))))
+  (let ((segments nil)
+        (exprs 0)
+        (offset 0))
+    (values
+     (with-output-to-string (out)
+       (loop for (kind . val) in sources
+             for text = (ecase kind
+                          (:expr val)
+                          (:file (%read-script-file val utf8)))
+             do (push (list offset kind
+                            (if (eq kind :expr) (incf exprs) val)
+                            text)
+                      segments)
+                (write-string text out)
+                (incf offset (length text))
+                (when (and (plusp (length text))
+                           (char/= (char text (1- (length text))) #\Newline))
+                  (write-char #\Newline out)
+                  (incf offset))))
+     (nreverse segments))))
+
+(defun %regexp-message (message)
+  "MESSAGE of a regexp error, in GNU sed's words."
+  ;; Error path only; speed does not matter.
+  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (if (string= message "Unmatched { or \\{")
+      "Unmatched \\{"
+      message))
+
+(defun script-location (segments pos)
+  "GNU sed's words for where in the script index POS is, given SEGMENTS."
+  ;; Error path only; speed does not matter.
+  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (let ((seg (or (find-if (lambda (s) (<= (first s) pos)) segments
+                          :from-end t)
+                 (list 0 :expr 1 ""))))
+    (destructuring-bind (start kind label text) seg
+      (let ((in (min (- pos start) (length text))))
+        (if (eq kind :expr)
+            (format nil "-e expression #~d, char ~d" label (max in 0))
+            (format nil "file ~a line ~d" label
+                    (1+ (count #\Newline text :end in))))))))
 
 ;;; Script parser
 
@@ -269,7 +304,9 @@ Returns (VALUES STDOUT-UB8-VECTOR EXIT-CODE)."
                    (parse-integer (sr-text sr)
                                   :start start :end (sr-pos sr)))))))
 
-(defun sr-read-delimited (sr delim &key (translate-n t) (brackets t) (keep-escapes t))
+(defun sr-read-delimited (sr delim &key (translate-n t) (brackets t)
+                                        (keep-escapes t)
+                                        (what "'s' command"))
   "Read characters up to unescaped DELIM; returns the extracted string.
 When BRACKETS is true (regexes), handles `[...]', `[]...]', `[^]...]', and
 POSIX sub-brackets `[:...:]', `[....]', `[=...=]'.  When KEEP-ESCAPES is NIL
@@ -282,7 +319,8 @@ POSIX sub-brackets `[:...:]', `[....]', `[=...=]'.  When KEEP-ESCAPES is NIL
     (loop
       (let ((ch (sr-next sr)))
         (unless ch
-          (error 'sed-script-error :message "unterminated `s' or regex command"))
+          (error 'sed-script-error
+                 :message (format nil "unterminated ~a" what)))
         (cond
           ((and (null bracket-state) (char= ch delim))
            (return (coerce out 'simple-string)))
@@ -299,6 +337,14 @@ POSIX sub-brackets `[:...:]', `[....]', `[=...=]'.  When KEEP-ESCAPES is NIL
                 (vector-push-extend #\\ out)
                 (when keep-escapes
                   (vector-push-extend #\\ out)))
+               ((and brackets (null bracket-state)
+                     (member next '(#\x #\o #\d #\c))
+                     (numeric-escape (sr-text sr) (1- (sr-pos sr))))
+                (multiple-value-bind (code end)
+                    (numeric-escape (sr-text sr) (1- (sr-pos sr)))
+                  ;; GNU sed hands the decoded character to the regexp as is.
+                  (vector-push-extend (code-char code) out)
+                  (setf (sr-pos sr) end)))
                (t
                 (when keep-escapes
                   (vector-push-extend #\\ out))
@@ -338,7 +384,7 @@ POSIX sub-brackets `[:...:]', `[....]', `[=...=]'.  When KEEP-ESCAPES is NIL
            (vector-push-extend ch out)))))))
 
 (defun sr-read-regex-addr (sr delim)
-  (let ((pat (sr-read-delimited sr delim))
+  (let ((pat (sr-read-delimited sr delim :what "address regex"))
         (case-fold nil)
         (multiline nil))
     (loop for ch = (sr-peek sr)
@@ -401,9 +447,35 @@ POSIX sub-brackets `[:...:]', `[....]', `[=...=]'.  When KEEP-ESCAPES is NIL
       (t
        (sr-read-address sr)))))
 
+(defun sr-end-of-command (sr)
+  "Signal an error unless the command just read is properly ended."
+  (sr-skip-hspaces sr)
+  (let ((ch (sr-peek sr)))
+    (when (and ch (not (member ch '(#\Newline #\; #\} #\#))))
+      (incf (sr-pos sr))
+      (error 'sed-script-error :message "extra characters after command"))))
+
+(defun %check-references (replacement groups)
+  "Signal an error if REPLACEMENT refers to a group above GROUPS."
+  ;; The script text is any string; this runs once per s command.
+  (declare (type string replacement)
+           (type fixnum groups)
+           (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (loop with i of-type fixnum = 0
+        with len = (length replacement)
+        while (< i len)
+        do (if (char= (char replacement i) #\\)
+               (let ((next (when (< (1+ i) len) (char replacement (1+ i)))))
+                 (when (and next (char<= #\1 next #\9)
+                            (> (digit-char-p next) groups))
+                   (error 'sed-script-error
+                          :message (format nil "invalid reference \\~c on 's' command's RHS" next)))
+                 (incf i 2))
+               (incf i))))
+
 (defun sr-read-subst-cmd (sr addr1 addr2 negated quiet-p)
   (let ((delim (or (sr-next sr)
-                   (error 'sed-script-error :message "missing delimiter after `s'"))))
+                   (error 'sed-script-error :message "unterminated 's' command"))))
     (when (member delim '(#\Newline #\\))
       (error 'sed-script-error :message "delimiter cannot be newline or backslash"))
     (let* ((pat (sr-read-delimited sr delim))
@@ -414,6 +486,7 @@ POSIX sub-brackets `[:...:]', `[....]', `[=...=]'.  When KEEP-ESCAPES is NIL
            (multiline nil)
            (exec-p nil)
            (nth 1)
+           (number-p nil)
            (write-file nil))
       (loop
         (let ((ch (sr-peek sr)))
@@ -421,8 +494,18 @@ POSIX sub-brackets `[:...:]', `[....]', `[=...=]'.  When KEEP-ESCAPES is NIL
             ((null ch) (return))
             ((member ch '(#\Space #\Tab)) (incf (sr-pos sr)))
             ((member ch '(#\Newline #\; #\} #\#)) (return))
-            ((char= ch #\g) (setf global-p t) (incf (sr-pos sr)))
-            ((char= ch #\p) (setf print-p t) (incf (sr-pos sr)))
+            ((char= ch #\g)
+             (when global-p
+               (incf (sr-pos sr))
+               (error 'sed-script-error
+                      :message "multiple 'g' options to 's' command"))
+             (setf global-p t) (incf (sr-pos sr)))
+            ((char= ch #\p)
+             (when print-p
+               (incf (sr-pos sr))
+               (error 'sed-script-error
+                      :message "multiple 'p' options to 's' command"))
+             (setf print-p t) (incf (sr-pos sr)))
             ((and (member ch '(#\i #\I)) (not (sr-posix sr)))
              (setf case-fold t) (incf (sr-pos sr)))
             ((and (member ch '(#\m #\M)) (not (sr-posix sr)))
@@ -431,8 +514,16 @@ POSIX sub-brackets `[:...:]', `[....]', `[=...=]'.  When KEEP-ESCAPES is NIL
              (when (sr-sandbox sr)
                (error 'sed-script-error :message "e/r/w commands disabled in sandbox mode"))
              (setf exec-p t) (incf (sr-pos sr)))
-            ((char<= #\1 ch #\9)
-             (setf nth (sr-read-uint sr)))
+            ((char<= #\0 ch #\9)
+             (when number-p
+               (incf (sr-pos sr))
+               (error 'sed-script-error
+                      :message "multiple number options to 's' command"))
+             (setf nth (sr-read-uint sr)
+                   number-p t)
+             (when (zerop nth)
+               (error 'sed-script-error
+                      :message "number option to 's' command may not be zero")))
             ((char= ch #\w)
              (when (sr-sandbox sr)
                (error 'sed-script-error :message "e/r/w commands disabled in sandbox mode"))
@@ -443,11 +534,15 @@ POSIX sub-brackets `[:...:]', `[....]', `[=...=]'.  When KEEP-ESCAPES is NIL
                      while (and c (char/= c #\Newline))
                      do (incf (sr-pos sr)))
                (setf write-file (string-right-trim '(#\Space #\Tab)
-                                                   (subseq (sr-text sr) start (sr-pos sr)))))
+                                                   (subseq (sr-text sr) start (sr-pos sr))))
+               (when (zerop (length write-file))
+                 (error 'sed-script-error
+                        :message "missing filename in r/R/w/W commands")))
              (return))
             (t
+             (incf (sr-pos sr))
              (error 'sed-script-error
-                    :message (format nil "unknown option to `s': ~c" ch))))))
+                    :message "unknown option to 's'")))))
       (let ((re (if (zerop (length pat))
                     (or (sr-last-regex sr)
                         (error 'sed-script-error :message "no previous regular expression"))
@@ -458,6 +553,7 @@ POSIX sub-brackets `[:...:]', `[....]', `[=...=]'.  When KEEP-ESCAPES is NIL
                                                :line-delim (sr-line-delim sr)
                                                :multiline multiline))))
         (setf (sr-last-regex sr) re)
+        (%check-references rep (re-group-count re))
         (let ((spec (build-subst-spec re rep
                                       :global-p global-p
                                       :quiet-p quiet-p
@@ -518,11 +614,14 @@ POSIX sub-brackets `[:...:]', `[....]', `[=...=]'.  When KEEP-ESCAPES is NIL
 
 (defun sr-read-y-cmd (sr addr1 addr2 negated)
   (let ((delim (or (sr-next sr)
-                   (error 'sed-script-error :message "missing delimiter after `y'"))))
-    (let* ((src (sr-read-delimited sr delim :brackets nil :keep-escapes nil))
-           (dst (sr-read-delimited sr delim :brackets nil :keep-escapes nil)))
+                   (error 'sed-script-error :message "unterminated 'y' command"))))
+    (let* ((src (sr-read-delimited sr delim :brackets nil :keep-escapes nil
+                                            :what "'y' command"))
+           (dst (sr-read-delimited sr delim :brackets nil :keep-escapes nil
+                                            :what "'y' command")))
       (unless (= (length src) (length dst))
-        (error 'sed-script-error :message "strings for `y' command are different lengths"))
+        (error 'sed-script-error :message "'y' command strings have different lengths"))
+      (sr-end-of-command sr)
       (make-sed-cmd :addr1 addr1 :addr2 addr2 :negated negated
                     :op #\y :arg (%build-y-spec src dst)))))
 
@@ -531,6 +630,9 @@ POSIX sub-brackets `[:...:]', `[....]', `[=...=]'.  When KEEP-ESCAPES is NIL
   ;; Builds text buffer dynamically.
   (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
   (sr-skip-hspaces sr)
+  (when (member (sr-peek sr) '(nil #\Newline))
+    (error 'sed-script-error
+           :message "expected \\ after 'a', 'c' or 'i'"))
   (when (eql (sr-peek sr) #\\)
     (incf (sr-pos sr))
     (when (eql (sr-peek sr) #\Newline)
@@ -753,8 +855,11 @@ or a UB8-VECTOR for `e command'."
   "Compile SOURCES (string or list of (:expr . str) / (:file . path)) into a SED-PROGRAM."
   ;; Script parser manipulates dynamic AST/command vectors.
   (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
-  (let* ((text (if (stringp sources) sources (combine-script-sources sources utf8)))
-         (auto-quiet (or quiet
+  (multiple-value-bind (text segments)
+      (if (stringp sources)
+          (values sources nil)
+          (combine-script-sources sources utf8))
+   (let* ((auto-quiet (or quiet
                          (and (>= (length text) 2)
                               (char= (char text 0) #\#)
                               (char= (char text 1) #\n))))
@@ -765,7 +870,23 @@ or a UB8-VECTOR for `e command'."
          (cmds (make-array 16 :adjustable t :fill-pointer 0))
          (labels (make-hash-table :test 'equal))
          (blocks nil))
-    (loop
+    (handler-bind
+        ((sed-script-error
+           (lambda (e)
+             (unless (sed-script-error-location e)
+               (setf (sed-script-error-location e)
+                     (script-location
+                      segments
+                      (if (string= (sed-script-error-message e)
+                                   "no previous regular expression")
+                          0
+                          (sr-pos sr)))))))
+         (invalid-regexp
+           (lambda (e)
+             (error 'sed-script-error
+                    :message (%regexp-message (invalid-regexp-message e))
+                    :location (script-location segments (sr-pos sr))))))
+     (loop
       (sr-skip-ws-and-semis sr)
       (when (>= (sr-pos sr) (sr-len sr))
         (return))
@@ -775,13 +896,21 @@ or a UB8-VECTOR for `e command'."
         (sr-skip-hspaces sr)
         (when (and addr1 (eql (sr-peek sr) #\,))
           (incf (sr-pos sr))
-          (setf addr2 (sr-read-addr2 sr)))
+          (setf addr2 (or (sr-read-addr2 sr)
+                          (progn
+                            (incf (sr-pos sr))
+                            (error 'sed-script-error
+                                   :message "unexpected ','")))))
         (when (and addr1 (eq (sed-addr-kind addr1) :line) (zerop (sed-addr-n1 addr1)))
           (when (or posix (null addr2) (not (eq (sed-addr-kind addr2) :regex)))
+            (incf (sr-pos sr))
             (error 'sed-script-error :message "invalid usage of line address 0")))
         (sr-skip-hspaces sr)
         (loop while (eql (sr-peek sr) #\!)
-              do (setf negated (not negated))
+              do (when negated
+                   (incf (sr-pos sr))
+                   (error 'sed-script-error :message "multiple '!'s"))
+                 (setf negated t)
                  (incf (sr-pos sr))
                  (sr-skip-hspaces sr))
         (let ((op (or (sr-next sr)
@@ -795,11 +924,14 @@ or a UB8-VECTOR for `e command'."
                (push idx blocks)))
             (#\}
              (unless blocks
-               (error 'sed-script-error :message "unexpected `}'"))
+               (error 'sed-script-error :message "unexpected '}'"))
+             (sr-end-of-command sr)
              (let ((open-idx (pop blocks)))
                (setf (sed-cmd-arg (aref cmds open-idx)) (fill-pointer cmds))))
             (#\:
              (let ((name (sr-read-label-arg sr)))
+               (when (zerop (length name))
+                 (error 'sed-script-error :message "\":\" lacks a label"))
                (setf (gethash name labels) (fill-pointer cmds))))
             ((#\b #\t #\T)
              (when (and posix (char= op #\T))
@@ -820,6 +952,7 @@ or a UB8-VECTOR for `e command'."
             ((#\d #\D #\p #\P #\= #\n #\N #\h #\H #\g #\G #\x #\z)
              (when (and posix (char= op #\z))
                (error 'sed-script-error :message "`z' is a GNU extension"))
+             (sr-end-of-command sr)
              (vector-push-extend
               (make-sed-cmd :addr1 addr1 :addr2 addr2 :negated negated :op op)
               cmds))
@@ -830,6 +963,7 @@ or a UB8-VECTOR for `e command'."
              (let ((code (or (sr-read-uint sr) 0)))
                (when (and posix (plusp code))
                  (error 'sed-script-error :message "exit code on `q' is a GNU extension"))
+               (sr-end-of-command sr)
                (vector-push-extend
                 (make-sed-cmd :addr1 addr1 :addr2 addr2 :negated negated
                               :op op :exit-code code)
@@ -852,6 +986,9 @@ or a UB8-VECTOR for `e command'."
                      do (incf (sr-pos sr)))
                (let ((fname (string-right-trim '(#\Space #\Tab)
                                                (subseq (sr-text sr) start (sr-pos sr)))))
+                 (when (zerop (length fname))
+                   (error 'sed-script-error
+                          :message "missing filename in r/R/w/W commands"))
                  (vector-push-extend
                   (make-sed-cmd :addr1 addr1 :addr2 addr2 :negated negated
                                 :op op :arg fname)
@@ -859,6 +996,7 @@ or a UB8-VECTOR for `e command'."
             (#\l
              (sr-skip-hspaces sr)
              (let ((w (or (sr-read-uint sr) line-length)))
+               (sr-end-of-command sr)
                (vector-push-extend
                 (make-sed-cmd :addr1 addr1 :addr2 addr2 :negated negated
                               :op op :exit-code w)
@@ -875,6 +1013,7 @@ or a UB8-VECTOR for `e command'."
             (#\F
              (when posix
                (error 'sed-script-error :message "`F' is a GNU extension"))
+             (sr-end-of-command sr)
              (vector-push-extend
               (make-sed-cmd :addr1 addr1 :addr2 addr2 :negated negated :op #\F)
               cmds))
@@ -893,9 +1032,11 @@ or a UB8-VECTOR for `e command'."
                    (error 'sed-script-error :message "expected newer version of sed")))))
             (t
              (error 'sed-script-error
-                    :message (format nil "unknown command: `~c'" op)))))))
+                    :message (format nil "unknown command: '~c'" op)))))))
+    )
     (when blocks
-      (error 'sed-script-error :message "unclosed `{'"))
+      (error 'sed-script-error :message "unmatched '{'"
+                               :location "-e expression #1, char 0"))
     (let ((cmd-vec (coerce cmds 'simple-vector)))
       ;; Resolve branch label targets to instruction indices.
       (dotimes (i (length cmd-vec))
@@ -907,7 +1048,8 @@ or a UB8-VECTOR for `e command'."
                         (length cmd-vec)
                         (or (gethash name labels)
                             (error 'sed-script-error
-                                   :message (format nil "undefined label `~a'" name)))))))))
+                                   :message (format nil "can't find label for jump to '~a'" name)
+                                   :status +exit-fatal+))))))))
       (multiple-value-bind (fast-subst fast-kind fast-data)
           (%analyze-fast-program cmd-vec auto-quiet utf8)
         (make-sed-program
@@ -921,7 +1063,7 @@ or a UB8-VECTOR for `e command'."
          :utf8 (and utf8 t)
          :line-delim line-delim
          :line-length line-length
-         :need-last-line-p (sr-need-last-line-p sr))))))
+         :need-last-line-p (sr-need-last-line-p sr)))))))
 
 ;;; General sed cycle interpreter (over SAP lines into out-slab)
 

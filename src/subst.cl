@@ -244,6 +244,37 @@ Returns updated NEXT-CASE."
                   (:case-next-lower (setf next-case :lower))
                   (:case-end        (setf case-mode :none  next-case :none))))))))
 
+(defun numeric-escape (text pos)
+  "Decode the sed escape \\xHH, \\oNNN, \\dNNN or \\cX in TEXT, where POS is
+the index of its letter.  Return the byte and the index after the escape, or
+NIL when TEXT has no such escape at POS."
+  ;; Script text may be any string; this runs once per escape.
+  (declare (type string text)
+           (type fixnum pos)
+           (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (let ((kind (char text pos))
+        (len (length text)))
+    (flet ((digits (radix max)
+             (loop for i of-type fixnum from (1+ pos)
+                   repeat max
+                   while (and (< i len) (digit-char-p (char text i) radix))
+                   finally (return
+                             (when (> i (1+ pos))
+                               (values (parse-integer text :start (1+ pos)
+                                                           :end i :radix radix)
+                                       i))))))
+      (case kind
+        (#\x (multiple-value-bind (n end) (digits 16 2)
+               (when n (values (logand n 255) end))))
+        (#\o (multiple-value-bind (n end) (digits 8 3)
+               (when n (values (logand n 255) end))))
+        (#\d (multiple-value-bind (n end) (digits 10 3)
+               (when n (values (logand n 255) end))))
+        (#\c (when (< (1+ pos) len)
+               (values (logxor (char-code (char-upcase (char text (1+ pos))))
+                               64)
+                       (+ pos 2))))))))
+
 (defun parse-replacement-template (template &key (utf8 t) posix)
   "Parse a sed s/// replacement string TEMPLATE into (VALUES REP-BYTES REP-OPS DYNAMIC-P).
 Handles &, \\0..\\9, \\n, \\t, escaped literals, and GNU \\L/\\U/\\l/\\u/\\E."
@@ -306,6 +337,16 @@ Handles &, \\0..\\9, \\n, \\t, escaped literals, and GNU \\L/\\U/\\l/\\u/\\E."
                           ((char= next #\n)
                            (push-code 10)
                            (incf i))
+                          ((and (not posix) (member next '(#\a #\f #\r #\v)))
+                           (push-code (ecase next
+                                        (#\a 7) (#\f 12) (#\r 13) (#\v 11)))
+                           (incf i))
+                          ((and (not posix) (member next '(#\x #\o #\d #\c))
+                                (numeric-escape template i))
+                           (multiple-value-bind (byte end)
+                               (numeric-escape template i)
+                             (push byte lit)
+                             (setf i end)))
                           ((and (not posix) (char= next #\t))
                            (push-code 9)
                            (incf i))

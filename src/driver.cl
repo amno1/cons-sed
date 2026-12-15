@@ -538,7 +538,10 @@ files 1..N-1 stage into per-file memory/unlinked fds flushed in exact file order
                 :line-delim (if (sed-config-null-data config) 0 10))
              ((or invalid-regexp sed-script-error) (e)
                (diag "~a" e)
-               (return-from run +exit-bad-usage+))))
+               (return-from run
+                 (if (typep e 'sed-script-error)
+                     (sed-script-error-status e)
+                     +exit-bad-usage+)))))
          (threads (%env-threads unbuffered)))
     (if (sed-config-in-place config)
         (let ((suffix (sed-config-in-place-suffix config))
