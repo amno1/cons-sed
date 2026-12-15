@@ -99,8 +99,13 @@ as well. The script may be `nil` when they give it. A bad option signals
 
 ## Differences from GNU
 
-Stub only: GNU `sed` CLI option parsing and empty CLI/REPL skeletons are
-present; script compilation and stream editing are not yet implemented.
+- `--debug` is accepted and does nothing. GNU prints the canonical program
+  and traces each line.
+- Error messages are in English only. GNU translates them.
+- The commands, addresses, `s` flags and escapes (`\xHH`, `\oNNN`, `\dNNN`,
+  `\cX`) match GNU `sed` 4.10, and so do the error messages with where in the
+  script they happened. `tests/test-gnu-cli.sh` compares both with
+  `/usr/bin/sed`.
 
 ## Building
 
