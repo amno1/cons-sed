@@ -2221,14 +2221,15 @@ candidate with SIMD, then match only the line of the candidate."
            (type ub8-vector lut)
            (sb-ext:muffle-conditions sb-ext:compiler-note))
   (%run-wave-chunks
-   sap 0 len delim (min (max 1 threads) 2) out-fd
+   sap 0 len delim (max 1 threads) out-fd
    (lambda () nil)
    (lambda (s cstart cend slab wstate)
      (declare (ignore wstate))
      (sed-translit-chunk s cstart cend slab lut contiguous-p
                          range-lo range-hi range-delta))
    :release-mmap-p release-mmap-p
-   :bandwidth-bound-p t))
+   :bandwidth-bound-p contiguous-p
+   :max-workers (if contiguous-p 4 8)))
 
 ;;; Fast address short-circuits: -n N,Mp, -n $p, N,Ms///
 
