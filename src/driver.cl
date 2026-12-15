@@ -543,6 +543,8 @@ files 1..N-1 stage into per-file memory/unlinked fds flushed in exact file order
                      (sed-script-error-status e)
                      +exit-bad-usage+)))))
          (threads (%env-threads unbuffered)))
+    (when (sed-config-debug config)
+      (debug-start program out-fd))
     (if (sed-config-in-place config)
         (let ((suffix (sed-config-in-place-suffix config))
               (follow (sed-config-follow-symlinks config))

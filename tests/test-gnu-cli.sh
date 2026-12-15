@@ -260,6 +260,27 @@ printf 'p\nk\n' > bad.sed
 check C sample.txt -f bad.sed
 check C sample.txt -e p -f bad.sed
 
+# --debug: the program, then each cycle.
+for e in 's/a/b/' '1d' '2,4p;$!N' '/a/,/e/{s/x/y/gI;p}' 'y/abc/xyz/' \
+         'b end;:end' 'l 5;=;q5' '/a/I!d' '2,+1d;3,~2p' '0,/a/d' \
+         's/a/B/;t;T' 'n' 'N;P;D' 'x' 'g' 'G' 'h;H' 'z' '=' 'F' 'p' 'P' 'd' \
+         'q' 'Q' '1!G;h;$!d' '$!{N;N}' 'N;N;N' '2{p;p}' 's/a/X/g;s/./Y/2' \
+         's/\(.\)\(x\)\?/[\1]/' 's/a/&&/' '1~2p' '$!N;l' '/b/{n;d}' \
+         'a x' 'i x' 'c x' 'r inc.txt' 'w /dev/null' 's/a/b/w /dev/null' \
+         's/\(a\)/\1x/2p' ':a;s/^.\{1,3\}$/&x/;ta' ':a;N;$!ba;s/\n/,/g' \
+         '/b/{:l;s/b/B/;tl}' '2{h;d};${G}' 's/x*/-/g' 's/a/\n/'; do
+  check C sample.txt --debug "$e"
+  check C sample.txt --debug -n "$e"
+done
+check C sample.txt --debug -E 's/(a|b)+/X/g'
+check C sample.txt --debug -s -n '$p' sample.txt
+printf 'a\nb\nc\nd\ne\nf\n' > six.txt
+# A range that starts at a line number the cycle read past with n or N.
+for e in '2,4p;N' '2,3p;N' '2,/4/p;n' '2,4d;n' '3,5{p;N}' '2,+1p;N' '2,+0p;N' '4,+0p;d' '3,~2p'; do
+  check C six.txt -n "$e"
+  check C six.txt "$e"
+done
+
 out=$("$BIN/sed" --version); rc=$?
 [ "$rc" = 0 ] && [[ "$out" == sed* ]] && pass=$((pass + 1)) || {
   fail=$((fail + 1))

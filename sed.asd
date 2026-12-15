@@ -49,6 +49,7 @@
                              (src "common")
                              (src "subst")
                              (src "script")
+                             (src "debug")
                              (src "api")))))
 
 (defsystem :sed/repl

@@ -174,6 +174,7 @@
    #:vm-exit-code
    #:compile-sed-program
    #:run-program-on-sap
+   #:debug-start
    #:execute-program-on-sap
    #:process-fd-mmap-or-read
 

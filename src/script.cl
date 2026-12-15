@@ -116,6 +116,7 @@ Returns (VALUES STDOUT-UB8-VECTOR EXIT-CODE)."
   (negated nil :type boolean)
   (op #\Space :type character)
   (arg nil)                             ; subst-spec, y-spec, target index, text bytes, etc.
+  (label nil)                           ; name of the label a b, t or T jumps to
   (exit-code 0 :type fixnum))
 (declaim (sb-ext:unmuffle-conditions sb-ext:compiler-note))
 
@@ -140,6 +141,8 @@ Returns (VALUES STDOUT-UB8-VECTOR EXIT-CODE)."
   (utf8 t :type boolean)
   (line-delim 10 :type (unsigned-byte 8))
   (line-length 70 :type fixnum)
+  (labels nil :type list)               ; (INDEX . NAME) of each label
+  (debug nil :type boolean)             ; trace the run, as --debug does
   (need-last-line-p nil :type boolean))
 
 (defstruct (sed-vm-state (:conc-name vm-) (:copier nil))
@@ -939,7 +942,7 @@ or a UB8-VECTOR for `e command'."
              (let ((name (sr-read-label-arg sr)))
                (vector-push-extend
                 (make-sed-cmd :addr1 addr1 :addr2 addr2 :negated negated
-                              :op op :arg name)
+                              :op op :arg name :label name)
                 cmds)))
             (#\s
              (vector-push-extend
@@ -1063,6 +1066,9 @@ or a UB8-VECTOR for `e command'."
          :utf8 (and utf8 t)
          :line-delim line-delim
          :line-length line-length
+         :labels (loop for name being the hash-keys of labels
+                         using (hash-value index)
+                       collect (cons index name))
          :need-last-line-p (sr-need-last-line-p sr)))))))
 
 ;;; General sed cycle interpreter (over SAP lines into out-slab)
@@ -1097,7 +1103,7 @@ or a UB8-VECTOR for `e command'."
             (cond
               ((null a1) t)
               ((null a2) (%addr-matches-p a1 line-no last-line-p pat-buf pat-len regs))
-              ((svref in-range-vec pc)
+              ((eq (svref in-range-vec pc) t)
                (let ((end-hit
                        (ecase (sed-addr-kind a2)
                          (:rel-offset (>= line-no (aref end-line-vec pc)))
@@ -1108,10 +1114,20 @@ or a UB8-VECTOR for `e command'."
                               (and (eq (sed-addr-kind a2) :line)
                                    (>= line-no (sed-addr-n1 a2))))))))
                  (when end-hit
-                   (setf (svref in-range-vec pc) nil))
-                 t))
+                   (setf (svref in-range-vec pc)
+                         (if (eq (sed-addr-kind a1) :line) :closed nil)))
+                 ;; A line number end that n or N stepped over ends the
+                 ;; range without this line being in it.
+                 (not (and (eq (sed-addr-kind a2) :line)
+                           (> line-no (sed-addr-n1 a2))))))
               (t
-               (when (%addr-matches-p a1 line-no last-line-p pat-buf pat-len regs)
+               ;; GNU sed: a range that starts at a line number also starts
+               ;; later, when that line was read by n or N, but only once.
+               (when (if (and (eq (sed-addr-kind a1) :line)
+                              (plusp (sed-addr-n1 a1)))
+                         (and (not (eq (svref in-range-vec pc) :closed))
+                              (>= line-no (sed-addr-n1 a1)))
+                         (%addr-matches-p a1 line-no last-line-p pat-buf pat-len regs))
                  (case (sed-addr-kind a2)
                    (:rel-offset
                     (setf (aref end-line-vec pc) (+ line-no (sed-addr-n1 a2)))
@@ -1126,6 +1142,12 @@ or a UB8-VECTOR for `e command'."
                     (unless (and (eq (sed-addr-kind a2) :line)
                                  (<= (sed-addr-n1 a2) line-no))
                       (setf (svref in-range-vec pc) t))))
+                 (when (and (eq (sed-addr-kind a1) :line)
+                            (or (eq (sed-addr-kind a2) :line)
+                                (and (eq (sed-addr-kind a2) :rel-offset)
+                                     (zerop (sed-addr-n1 a2))))
+                            (not (eq (svref in-range-vec pc) t)))
+                   (setf (svref in-range-vec pc) :closed))
                  t)))))
       (if (sed-cmd-negated cmd) (not raw) raw))))
 
@@ -1138,7 +1160,8 @@ or a UB8-VECTOR for `e command'."
           (nth-value 1 (utf8-decode-sap sap pos pat-len))
           (1+ pos))))
 
-(defun %apply-subst-to-buf (spec pat-buf pat-len regs utf8 &optional work-slab)
+(defun %apply-subst-to-buf (spec pat-buf pat-len regs utf8
+                           &optional work-slab first-regs)
   "Apply SUBST-SPEC to PAT-BUF[0..PAT-LEN); returns (VALUES NEW-BUF NEW-LEN MATCHED-P)."
   ;; Builds new pattern buffer on replacement.
   (declare (type subst-spec spec)
@@ -1163,6 +1186,8 @@ or a UB8-VECTOR for `e command'."
         (loop while (<= pos pat-len)
               for hit = (search-sap re sap pos pat-len 0 pat-len pat-len regs)
               do (unless hit (return))
+                 (when (and first-regs (< (aref (the fixnum-vector first-regs) 0) 0))
+                   (replace (the fixnum-vector first-regs) regs))
                  (let ((m-end (aref regs 1)))
                    (cond
                      ((and (= m-end hit) (= hit min-next-pos))
@@ -1349,6 +1374,10 @@ shared external write/read/exec file ordering dependencies."
                          (or (sspec-write-file spec)
                              (sspec-exec-p spec)))))))
 
+(declaim (ftype function make-debug-state-for debug-emit debug-input
+                debug-buffer debug-visit debug-arrive debug-registers
+                debug-after))
+
 (defun run-program-on-sap (program sap len out-slab
                            &key (start-line 1) state (last-file-p t)
                                 out-fd release-mmap-p (filename "-"))
@@ -1404,6 +1433,10 @@ Returns (VALUES EXIT-STATUS LAST-LINE-NO QUIT-P WRITE-ERRNO)."
          (exit-code (if state (vm-exit-code state) 0))
          (quit-p (if state (vm-quit-p state) nil))
          (write-err nil)
+         (dbg (when (sed-program-debug program)
+                (make-debug-state-for program)))
+         (dbg-regs (make-array (length regs) :element-type 'fixnum
+                                             :initial-element -1))
          (released-to 0))
     (declare (type simple-vector cmds in-range-vec)
              (type fixnum-vector regs end-line-vec)
@@ -1549,15 +1582,22 @@ Returns (VALUES EXIT-STATUS LAST-LINE-NO QUIT-P WRITE-ERRNO)."
            (loop while (and (not quit-p) (read-next-line))
                  do (let ((pc 0)
                           (suppress-autoprint nil)
-                          (subst-since-branch nil))
+                          (subst-since-branch nil)
+                          (dbg-quit nil))
                       (declare (type fixnum pc))
+                      (when dbg
+                        (debug-input out-slab filename line-no)
+                        (debug-buffer out-slab "PATTERN: " pat-buf pat-start pat-end))
                       (loop while (and (< pc ncmds) (not write-err))
                             for cmd of-type sed-cmd = (svref cmds pc)
-                            do (if (not (cmd-active-fast-p cmd pc))
+                            do (when dbg
+                                 (debug-visit out-slab dbg pc cmd))
+                               (if (not (cmd-active-fast-p cmd pc))
                                    (setf pc (if (char= (sed-cmd-op cmd) #\{)
                                                 (the fixnum (sed-cmd-arg cmd))
                                                 (1+ pc)))
-                                   (ecase (sed-cmd-op cmd)
+                                   (progn
+                                    (ecase (sed-cmd-op cmd)
                                      ((#\{ #\}) (incf pc))
                                      (#\d (setf suppress-autoprint t) (return))
                                      (#\D
@@ -1565,7 +1605,8 @@ Returns (VALUES EXIT-STATUS LAST-LINE-NO QUIT-P WRITE-ERRNO)."
                                         (declare (type fixnum nl))
                                         (cond
                                           ((< nl 0)
-                                           (setf suppress-autoprint t)
+                                           (setf suppress-autoprint t
+                                                 dbg-quit t)
                                            (return))
                                           (t
                                            (setf pat-start (1+ nl)
@@ -1592,11 +1633,13 @@ Returns (VALUES EXIT-STATUS LAST-LINE-NO QUIT-P WRITE-ERRNO)."
                                       (%emit-line-number out-slab line-no delim)
                                       (incf pc))
                                      (#\q
-                                      (setf exit-code (sed-cmd-exit-code cmd) quit-p t)
+                                      (setf exit-code (sed-cmd-exit-code cmd) quit-p t
+                                            dbg-quit t)
                                       (return))
                                      (#\Q
                                       (setf exit-code (sed-cmd-exit-code cmd)
                                             quit-p t
+                                            dbg-quit t
                                             suppress-autoprint t)
                                       (return))
                                      (#\n
@@ -1610,6 +1653,10 @@ Returns (VALUES EXIT-STATUS LAST-LINE-NO QUIT-P WRITE-ERRNO)."
                                       (incf pc))
                                      (#\N
                                       (when (>= pos len)
+                                        (when dbg
+                                          (debug-emit out-slab
+                                                      (format nil "END-OF-CYCLE:~%"))
+                                          (setf dbg-quit t))
                                         (unless (or quiet posix)
                                           (%emit-pat-slice out-slab pat-buf pat-start pat-end
                                                            pat-has-delim delim))
@@ -1702,10 +1749,26 @@ Returns (VALUES EXIT-STATUS LAST-LINE-NO QUIT-P WRITE-ERRNO)."
                                      (#\s
                                       (normalize-pat)
                                       (let ((spec (sed-cmd-arg cmd)))
+                                        (when dbg
+                                          (setf (aref dbg-regs 0) -1))
                                         (multiple-value-bind (nb nlen matched)
                                             (%apply-subst-to-buf spec pat-buf pat-end
-                                                                 regs utf8 subst-slab)
+                                                                 regs utf8 subst-slab
+                                                                 dbg-regs)
+                                          (when (and dbg (not matched) (sspec-regexp spec)
+                                                     (>= (aref dbg-regs 0) 0))
+                                            (debug-registers
+                                             out-slab dbg-regs
+                                             (re-group-count (sspec-regexp spec))
+                                             pat-buf))
                                           (when matched
+                                            (when dbg
+                                              (debug-registers
+                                               out-slab dbg-regs
+                                               (if (sspec-regexp spec)
+                                                   (re-group-count (sspec-regexp spec))
+                                                   0)
+                                               pat-buf))
                                             (setf subst-since-branch t)
                                             (ensure-pat-fresh nlen)
                                             (when (plusp nlen)
@@ -1743,7 +1806,7 @@ Returns (VALUES EXIT-STATUS LAST-LINE-NO QUIT-P WRITE-ERRNO)."
                                       (incf pc))
                                      (#\c
                                       (when (or (null (sed-cmd-addr2 cmd))
-                                                (not (svref in-range-vec pc)))
+                                                (not (eq (svref in-range-vec pc) t)))
                                         (slab-append-u8 out-slab (sed-cmd-arg cmd))
                                         (slab-append-byte out-slab delim))
                                       (setf suppress-autoprint t)
@@ -1797,8 +1860,17 @@ Returns (VALUES EXIT-STATUS LAST-LINE-NO QUIT-P WRITE-ERRNO)."
                                       (let ((fbytes (string-bytes filename)))
                                         (slab-append-u8 out-slab fbytes)
                                         (slab-append-byte out-slab delim))
-                                      (incf pc))))
+                                      (incf pc)))
+                                    (when dbg
+                                      (debug-after out-slab (sed-cmd-op cmd)
+                                                   pat-buf pat-start pat-end
+                                                   hold-buf hold-len))))
                             (maybe-flush-slab))
+                      (when dbg
+                        (when (>= pc ncmds)
+                          (debug-arrive out-slab dbg ncmds))
+                        (unless dbg-quit
+                          (debug-emit out-slab (format nil "END-OF-CYCLE:~%"))))
                       (unless (or quiet suppress-autoprint write-err)
                         (%emit-pat-slice out-slab pat-buf pat-start pat-end
                                          pat-has-delim delim))
