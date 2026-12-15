@@ -882,7 +882,7 @@ nothing."
                              pat-has-delim delim))
           (when (sspec-write-file spec)
             (%write-slice-to-file vm (sspec-write-file spec)
-                                 0 pat-end pat-has-delim)))))))
+                                  0 pat-end pat-has-delim)))))))
 
 (defun %cmd-y (vm cmd)
   (declare (type sed-vm-state vm)
@@ -988,15 +988,15 @@ nothing."
        (incf pc))
       (#\w
        (%write-slice-to-file vm (sed-cmd-arg cmd)
-                            pat-start pat-end pat-has-delim)
+                             pat-start pat-end pat-has-delim)
        (incf pc))
       (#\W
        (let ((nl (%find-first-delim vm)))
          (declare (type fixnum nl))
          (%write-slice-to-file vm (sed-cmd-arg cmd)
-                              pat-start
-                              (if (< nl 0) pat-end nl)
-                              (if (< nl 0) pat-has-delim t)))
+                               pat-start
+                               (if (< nl 0) pat-end nl)
+                               (if (< nl 0) pat-has-delim t)))
        (incf pc))
       (#\b
        (setf pc (the fixnum (sed-cmd-arg cmd))))
