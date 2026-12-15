@@ -35,6 +35,16 @@
   (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
   (princ-to-string x))
 
+(defun %resolve-name (name)
+  "The file NAME as the operating system should open it.  A relative name
+is taken from *DEFAULT-PATHNAME-DEFAULTS*, as Lisp does, since a REPL may
+run in another directory than the process.  \"-\" and other things than
+strings stay as they are."
+  (if (and (stringp name) (plusp (length name)) (string/= name "-"))
+      (sb-ext:native-namestring
+       (merge-pathnames (sb-ext:parse-native-namestring name)))
+      name))
+
 (defun sed:sed (script files &key binary regexp-extended debug expression file
                               follow-symlinks in-place line-length null-data
                               quiet posix sandbox separate unbuffered
@@ -73,12 +83,12 @@ files.  A usage error is a USAGE-ERROR."
                               (%items expression)))
           (apply-option #\e text))
         (dolist (name (%items file))
-          (apply-option #\f name))))
+          (apply-option #\f (%resolve-name name)))))
     (unless scripts
       (let ((*signal-usage-errors* t))
         (usage-failure "no script given")))
     (setf (sed-config-scripts config) (nreverse scripts)
-          (sed-config-files config) (%items files))
+          (sed-config-files config) (mapcar #'%resolve-name (%items files)))
     (call-with-output-fd stream
                          (lambda (fd)
                            (let ((*program-name* "sed"))

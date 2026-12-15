@@ -63,6 +63,11 @@
               (list 0 (lines "hell0" "x")))
        (check "extended" (written "s/(l+)/<\\1>/" *one* :regexp-extended t)
               (list 0 (lines "he<ll>o" "wor<l>d" "x")))
+       (check "file name from the Lisp default directory"
+              (let ((*default-pathname-defaults*
+                      (make-pathname :name nil :type nil :defaults *one*)))
+                (written "1q" (file-namestring *one*)))
+              (list 0 (lines "hello")))
        (check "two files, one stream" (written "$p" (list *one* *two*)
                                                :quiet t)
               (list 0 (lines "again")))
