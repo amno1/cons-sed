@@ -1944,7 +1944,157 @@ write ordered output to OUT-FD.  Returns NIL on success or an errno on write fai
                             :release-mmap-p release-mmap-p))
 
 ;;; Fast filter path (/pat/d and -n '/pat/p')
-;; TODO: the same as the above, refactor
+(declaim (inline %filter-keep-rest))
+(defun %filter-keep-rest (out-slab sap start end copy-start)
+  "Keep SAP[COPY-START..END) in OUT-SLAB after the lines before it were
+dropped.  When nothing was dropped from START, pass the whole range through."
+  (declare (type out-slab out-slab)
+           (type sb-sys:system-area-pointer sap)
+           (type fixnum start end copy-start))
+  (if (= copy-start start)
+      (slab-set-passthrough out-slab sap start end)
+      (when (< copy-start end)
+        (slab-append-sap out-slab sap copy-start end))))
+
+(defun %filter-chunk-literal (regexp lit pf keep-matching-p sap start end out-slab)
+  "Filter SAP[START..END) with the literal LIT, which REGEXP matches, by
+searching the bytes with SIMD."
+  (declare (type compiled-regexp regexp)
+           (type ub8-vector lit)
+           (type sb-sys:system-area-pointer sap)
+           (type fixnum start end)
+           (type out-slab out-slab)
+           (optimize (speed 3) (safety 0)))
+  (let* ((delim (re-line-delim regexp))
+         (pat-len (length lit))
+         (case-fold (re-case-fold regexp))
+         (rare-a (pf-rare-a pf))
+         (rare-b (pf-rare-b pf))
+         (b0 (aref lit 0))
+         (lit-limit (if (= pat-len 1) end (- (+ end 1) pat-len)))
+         (pos start))
+    (declare (type fixnum pat-len rare-a rare-b lit-limit pos)
+             (type (unsigned-byte 8) b0 delim))
+    (loop while (< pos lit-limit)
+          for hit of-type fixnum =
+            (if (= pat-len 1)
+                (if (and case-fold (<= 97 b0 122))
+                    (simd-find-bytes2-u8-sap-forward sap pos lit-limit b0 (- b0 32))
+                    (simd-find-u8-sap-forward sap pos lit-limit b0))
+                (simd-find-literal-sap-forward sap pos lit-limit lit rare-a rare-b
+                                               case-fold))
+          do (when (< hit 0)
+               (return))
+             (let* ((prev-nl (if (= hit pos)
+                                 -1
+                                 (simd-find-u8-sap-backward sap pos hit delim)))
+                    (line-start (if (< prev-nl 0) pos (1+ prev-nl)))
+                    (nl (simd-find-u8-sap-forward sap (the fixnum (+ hit pat-len))
+                                                  end delim))
+                    (rec-end (if (< nl 0) end (1+ nl))))
+               (declare (type fixnum prev-nl line-start nl rec-end))
+               (if keep-matching-p
+                   (slab-append-sap out-slab sap line-start rec-end)
+                   (when (> line-start pos)
+                     (slab-append-sap out-slab sap pos line-start)))
+               (setf pos rec-end)))
+    (unless keep-matching-p
+      (%filter-keep-rest out-slab sap start end pos))))
+
+(defun %filter-chunk-prefiltered (regexp pf keep-matching-p sap start end out-slab
+                                  regs)
+  "Filter SAP[START..END) with REGEXP, which has the prefilter PF: find a
+candidate with SIMD, then match only the line of the candidate."
+  (declare (type compiled-regexp regexp)
+           (type sb-sys:system-area-pointer sap)
+           (type fixnum start end)
+           (type out-slab out-slab)
+           (type fixnum-vector regs)
+           (optimize (speed 3) (safety 0)))
+  (let ((delim (re-line-delim regexp))
+        (bol-pf-p (eq (pf-kind pf) :bol))
+        (pos start)
+        (copy-start start)
+        (jit-sap (re-jit-sap regexp))
+        (jit-pf-sap (re-jit-pf-sap regexp))
+        (jit-pf-skip (re-jit-pf-skip regexp)))
+    (declare (type fixnum pos copy-start jit-pf-skip)
+             (type (unsigned-byte 8) delim)
+             (type (or null sb-sys:system-area-pointer) jit-sap jit-pf-sap))
+    (sb-sys:with-pinned-objects (regs)
+      (let ((regs-sap (sb-sys:vector-sap regs)))
+        (declare (ignorable regs-sap))
+        (loop while (< pos end)
+              for cand of-type fixnum =
+                (prefilter-candidate-sap regexp sap pos end pos end end)
+              do (when (or (< cand 0) (>= cand end))
+                   (return))
+                 (let* ((prev-nl (if (= cand pos)
+                                     -1
+                                     (simd-find-u8-sap-backward sap pos cand delim)))
+                        (line-start (if (< prev-nl 0) pos (1+ prev-nl)))
+                        (nl (simd-find-u8-sap-forward sap cand end delim))
+                        (cend (if (< nl 0) end nl))
+                        (rec-end (if (< nl 0) end (1+ nl)))
+                        (m (if (<= cand cend)
+                               (%match-cand-in-sap regexp jit-sap jit-pf-sap
+                                                   jit-pf-skip sap cand line-start
+                                                   cend regs regs-sap)
+                               -1))
+                        (matched
+                          (cond
+                            ((>= m 0) t)
+                            (bol-pf-p nil)
+                            (t
+                             (let ((next-try (if (<= m -3)
+                                                 (- -2 m)
+                                                 (%next-start nil sap
+                                                              (re-utf8 regexp)
+                                                              cand cend))))
+                               (declare (type fixnum next-try))
+                               (and (<= next-try cend)
+                                    (not (null (search-sap regexp sap next-try cend
+                                                           line-start cend cend
+                                                           regs)))))))))
+                   (declare (type fixnum prev-nl line-start nl cend rec-end m))
+                   (when matched
+                     (cond
+                       (keep-matching-p
+                        (slab-append-sap out-slab sap line-start rec-end))
+                       (t
+                        (when (> line-start copy-start)
+                          (slab-append-sap out-slab sap copy-start line-start))
+                        (setf copy-start rec-end))))
+                   (setf pos rec-end)))))
+    (unless keep-matching-p
+      (%filter-keep-rest out-slab sap start end copy-start))))
+
+(defun %filter-chunk-by-line (regexp keep-matching-p sap start end out-slab regs)
+  "Filter SAP[START..END) with REGEXP by matching each line in turn."
+  (declare (type compiled-regexp regexp)
+           (type sb-sys:system-area-pointer sap)
+           (type fixnum start end)
+           (type out-slab out-slab)
+           (type fixnum-vector regs)
+           (optimize (speed 3) (safety 0)))
+  (let ((delim (re-line-delim regexp))
+        (pos start)
+        (copy-start start))
+    (declare (type fixnum pos copy-start)
+             (type (unsigned-byte 8) delim))
+    (loop while (< pos end)
+          for nl of-type fixnum = (simd-find-u8-sap-forward sap pos end delim)
+          for cend of-type fixnum = (if (< nl 0) end nl)
+          for rec-end of-type fixnum = (if (< nl 0) end (1+ nl))
+          for matched = (search-sap regexp sap pos cend pos cend cend regs)
+          for keep = (if keep-matching-p matched (not matched))
+          do (unless keep
+               (when (> pos copy-start)
+                 (slab-append-sap out-slab sap copy-start pos))
+               (setf copy-start rec-end))
+             (setf pos rec-end))
+    (%filter-keep-rest out-slab sap start end copy-start)))
+
 (defun sed-filter-chunk (regexp keep-matching-p sap start end out-slab regs)
   "Filter lines in SAP[START..END) matching REGEXP, appending kept lines to OUT-SLAB."
   (declare (type compiled-regexp regexp)
@@ -1955,126 +2105,18 @@ write ordered output to OUT-FD.  Returns NIL on success or an errno on write fai
            (optimize (speed 3) (safety 0)))
   (when (>= start end)
     (return-from sed-filter-chunk nil))
-  (let* ((delim (re-line-delim regexp))
-         (pf (re-prefilter regexp))
-         (lit (pure-literal-p regexp delim))
-         (has-pf (and pf (not (eq (pf-kind pf) :none))))
-         (bol-pf-p (and pf (eq (pf-kind pf) :bol))))
+  (let* ((pf (re-prefilter regexp))
+         (lit (pure-literal-p regexp (re-line-delim regexp))))
     (cond
       ;; Direct SIMD literal filter (/ERROR/d, -n /ERROR/p, /ERROR/w file)
       ((and lit (or (= (length lit) 1) (eq (pf-kind pf) :literal)))
-       (let* ((pat-len (length lit))
-              (case-fold (re-case-fold regexp))
-              (rare-a (pf-rare-a pf))
-              (rare-b (pf-rare-b pf))
-              (b0 (aref lit 0))
-              (lit-limit (if (= pat-len 1) end (- (+ end 1) pat-len)))
-              (pos start))
-         (declare (type ub8-vector lit)
-                  (type fixnum pat-len rare-a rare-b lit-limit pos)
-                  (type (unsigned-byte 8) b0))
-         (loop while (< pos lit-limit)
-               for hit of-type fixnum =
-                 (if (= pat-len 1)
-                     (if (and case-fold (<= 97 b0 122))
-                         (simd-find-bytes2-u8-sap-forward sap pos lit-limit b0 (- b0 32))
-                         (simd-find-u8-sap-forward sap pos lit-limit b0))
-                     (simd-find-literal-sap-forward sap pos lit-limit lit rare-a rare-b case-fold))
-               do (when (< hit 0)
-                    (return))
-                  (let* ((prev-nl (if (= hit pos)
-                                      -1
-                                      (simd-find-u8-sap-backward sap pos hit delim)))
-                         (line-start (if (< prev-nl 0) pos (1+ prev-nl)))
-                         (nl (simd-find-u8-sap-forward sap (the fixnum (+ hit pat-len))
-                                                       end delim))
-                         (rec-end (if (< nl 0) end (1+ nl))))
-                    (declare (type fixnum prev-nl line-start nl rec-end))
-                    (if keep-matching-p
-                        (slab-append-sap out-slab sap line-start rec-end)
-                        (when (> line-start pos)
-                          (slab-append-sap out-slab sap pos line-start)))
-                    (setf pos rec-end)))
-         (unless keep-matching-p
-           (if (= pos start)
-               (slab-set-passthrough out-slab sap start end)
-               (when (< pos end)
-                 (slab-append-sap out-slab sap pos end))))))
-      ;; Prefiltered regex filter with JIT prefix fusion + no double-matching on cand
-      (has-pf
-       (let ((pos start)
-             (copy-start start)
-             (jit-sap (re-jit-sap regexp))
-             (jit-pf-sap (re-jit-pf-sap regexp))
-             (jit-pf-skip (re-jit-pf-skip regexp)))
-         (declare (type fixnum pos copy-start jit-pf-skip)
-                  (type (or null sb-sys:system-area-pointer) jit-sap jit-pf-sap))
-         (sb-sys:with-pinned-objects (regs)
-           (let ((regs-sap (sb-sys:vector-sap regs)))
-             (declare (ignorable regs-sap))
-             (loop while (< pos end)
-                   for cand of-type fixnum = (prefilter-candidate-sap regexp sap pos end pos end end)
-                   do (when (or (< cand 0) (>= cand end))
-                        (return))
-                      (let* ((prev-nl (if (= cand pos)
-                                          -1
-                                          (simd-find-u8-sap-backward sap pos cand delim)))
-                             (line-start (if (< prev-nl 0) pos (1+ prev-nl)))
-                             (nl (simd-find-u8-sap-forward sap cand end delim))
-                             (cend (if (< nl 0) end nl))
-                             (rec-end (if (< nl 0) end (1+ nl)))
-                             (m (if (<= cand cend)
-                                    (%match-cand-in-sap regexp jit-sap jit-pf-sap jit-pf-skip
-                                                        sap cand line-start cend regs regs-sap)
-                                    -1))
-                             (matched
-                               (cond
-                                 ((>= m 0) t)
-                                 (bol-pf-p nil)
-                                 (t
-                                  (let ((next-try (if (<= m -3)
-                                                      (- -2 m)
-                                                      (%next-start
-                                                       nil sap (re-utf8 regexp)
-                                                       cand cend))))
-                                    (declare (type fixnum next-try))
-                                    (and (<= next-try cend)
-                                         (not (null (search-sap regexp sap next-try cend
-                                                                line-start cend cend regs)))))))))
-                        (declare (type fixnum prev-nl line-start nl cend rec-end m))
-                        (if keep-matching-p
-                            (when matched
-                              (slab-append-sap out-slab sap line-start rec-end))
-                            (when matched
-                              (when (> line-start copy-start)
-                                (slab-append-sap out-slab sap copy-start line-start))
-                              (setf copy-start rec-end)))
-                        (setf pos rec-end)))))
-         (unless keep-matching-p
-           (if (= copy-start start)
-               (slab-set-passthrough out-slab sap start end)
-               (when (< copy-start end)
-                 (slab-append-sap out-slab sap copy-start end))))))
-      ;; Unprefiltered regex fallback
+       (%filter-chunk-literal regexp lit pf keep-matching-p sap start end out-slab))
+      ;; Prefiltered regex filter with JIT prefix fusion
+      ((and pf (not (eq (pf-kind pf) :none)))
+       (%filter-chunk-prefiltered regexp pf keep-matching-p sap start end out-slab
+                                  regs))
       (t
-       (let ((pos start)
-             (copy-start start))
-         (declare (type fixnum pos copy-start))
-         (loop while (< pos end)
-               for nl of-type fixnum = (simd-find-u8-sap-forward sap pos end delim)
-               for cend of-type fixnum = (if (< nl 0) end nl)
-               for rec-end of-type fixnum = (if (< nl 0) end (1+ nl))
-               for matched = (search-sap regexp sap pos cend pos cend cend regs)
-               for keep = (if keep-matching-p matched (not matched))
-               do (unless keep
-                    (when (> pos copy-start)
-                      (slab-append-sap out-slab sap copy-start pos))
-                    (setf copy-start rec-end))
-                  (setf pos rec-end))
-         (when (> end copy-start)
-           (if (= copy-start start)
-               (slab-set-passthrough out-slab sap start end)
-               (slab-append-sap out-slab sap copy-start end))))))))
+       (%filter-chunk-by-line regexp keep-matching-p sap start end out-slab regs)))))
 
 (defun sed-filter-sap-parallel (regexp keep-matching-p sap len out-fd
                                 &key (threads (min 8 (ncpus)))
