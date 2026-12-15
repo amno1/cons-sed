@@ -238,7 +238,8 @@ the expression number or the file name, to say where an error happened."
 (defun %regexp-message (message)
   "MESSAGE of a regexp error, in GNU sed's words."
   ;; Error path only; speed does not matter.
-  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (declare (type simple-string message)
+           (sb-ext:muffle-conditions sb-ext:compiler-note))
   (if (string= message "Unmatched { or \\{")
       "Unmatched \\{"
       message))
@@ -271,6 +272,7 @@ the expression number or the file name, to say where an error happened."
   (last-regex nil)
   (need-last-line-p nil :type boolean))
 
+(declaim (inline sr-peek sr-next sr-skip-hspaces))
 (defun sr-peek (sr)
   (when (< (sr-pos sr) (sr-len sr))
     (char (sr-text sr) (sr-pos sr))))
