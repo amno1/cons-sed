@@ -26,9 +26,9 @@
 
 (declaim (optimize (speed 3) (safety 1)))
 
-(defun %addr-matches-p (addr line-no last-line-p pat-buf pat-len regs)
+(defun %addr-matches-p (addr line-no last-line-p pat-sap pat-len regs)
   (declare (type fixnum line-no pat-len)
-           (type ub8-vector pat-buf)
+           (type sb-sys:system-area-pointer pat-sap)
            (type fixnum-vector regs))
   (ecase (sed-addr-kind addr)
     (:line (= line-no (sed-addr-n1 addr)))
@@ -40,22 +40,22 @@
                  (and (>= line-no first)
                       (zerop (mod (- line-no first) step))))))
     (:regex
-     (not (null (search-ub8 (sed-addr-regexp addr)
-                            pat-buf 0 pat-len 0 pat-len pat-len regs))))))
+     (not (null (search-sap (sed-addr-regexp addr)
+                            pat-sap 0 pat-len 0 pat-len pat-len regs))))))
 
-(defun %cmd-active-p (cmd pc in-range-vec end-line-vec line-no last-line-p pat-buf pat-len regs)
+(defun %cmd-active-p (cmd pc in-range-vec end-line-vec line-no last-line-p pat-sap pat-len regs)
   (declare (type sed-cmd cmd)
            (type fixnum pc line-no pat-len)
            (type simple-vector in-range-vec)
            (type fixnum-vector end-line-vec)
-           (type ub8-vector pat-buf)
+           (type sb-sys:system-area-pointer pat-sap)
            (type fixnum-vector regs))
   (let ((a1 (sed-cmd-addr1 cmd))
         (a2 (sed-cmd-addr2 cmd)))
     (let ((raw
             (cond
               ((null a1) t)
-              ((null a2) (%addr-matches-p a1 line-no last-line-p pat-buf pat-len regs))
+              ((null a2) (%addr-matches-p a1 line-no last-line-p pat-sap pat-len regs))
               ((eq (svref in-range-vec pc) t)
                (let ((end-hit
                        (ecase (sed-addr-kind a2)
@@ -63,7 +63,7 @@
                          (:rel-step (and (>= line-no (aref end-line-vec pc))
                                          (zerop (mod line-no (sed-addr-n1 a2)))))
                          ((:line :last :step :regex)
-                          (or (%addr-matches-p a2 line-no last-line-p pat-buf pat-len regs)
+                          (or (%addr-matches-p a2 line-no last-line-p pat-sap pat-len regs)
                               (and (eq (sed-addr-kind a2) :line)
                                    (>= line-no (sed-addr-n1 a2))))))))
                  (when end-hit
@@ -80,7 +80,7 @@
                               (plusp (sed-addr-n1 a1)))
                          (and (not (eq (svref in-range-vec pc) :closed))
                               (>= line-no (sed-addr-n1 a1)))
-                         (%addr-matches-p a1 line-no last-line-p pat-buf pat-len regs))
+                         (%addr-matches-p a1 line-no last-line-p pat-sap pat-len regs))
                  (case (sed-addr-kind a2)
                    (:rel-offset
                     (setf (aref end-line-vec pc) (+ line-no (sed-addr-n1 a2)))
@@ -113,12 +113,13 @@
           (nth-value 1 (utf8-decode-sap sap pos pat-len))
           (1+ pos))))
 
-(defun %apply-subst-to-buf (spec pat-buf pat-len regs utf8
-                           &optional work-slab first-regs)
-  "Apply SUBST-SPEC to PAT-BUF[0..PAT-LEN); returns (VALUES NEW-BUF NEW-LEN MATCHED-P)."
-  ;; Builds new pattern buffer on replacement.
+(defun %apply-subst (spec sap pat-len regs utf8
+                     &optional work-slab first-regs)
+  "Apply SUBST-SPEC to the bytes SAP[0..PAT-LEN).  Return (VALUES NEW-BUF
+NEW-LEN T) with the result in a new buffer, or (VALUES NIL PAT-LEN NIL) when
+nothing matched."
   (declare (type subst-spec spec)
-           (type ub8-vector pat-buf)
+           (type sb-sys:system-area-pointer sap)
            (type fixnum pat-len)
            (type fixnum-vector regs)
            (sb-ext:muffle-conditions sb-ext:compiler-note))
@@ -134,48 +135,46 @@
         (occ 0)
         (matched-p nil)
         (min-next-pos -1))
-    (sb-sys:with-pinned-objects (pat-buf)
-      (let ((sap (sb-sys:vector-sap pat-buf)))
-        (loop while (<= pos pat-len)
-              for hit = (search-sap re sap pos pat-len 0 pat-len pat-len regs)
-              do (unless hit (return))
-                 (when (and first-regs (< (aref (the fixnum-vector first-regs) 0) 0))
-                   (replace (the fixnum-vector first-regs) regs))
-                 (let ((m-end (aref regs 1)))
-                   (cond
-                     ((and (= m-end hit) (= hit min-next-pos))
-                      (if (< hit pat-len)
-                          (setf pos (%advance-empty-pos sap hit pat-len utf8))
-                          (return)))
-                     (t
-                      (incf occ)
-                      (if (if global-p (>= occ nth) (= occ nth))
-                          (progn
-                            (setf matched-p t)
-                            (slab-append-sap out sap cursor hit)
-                            (if (sspec-dynamic-rep-p spec)
-                                (emit-replacement out sap (sspec-rep-ops spec) regs utf8)
-                                (slab-append-u8 out (sspec-rep-bytes spec)))
-                            (setf cursor m-end)
-                            (unless global-p (return))
-                            (if (= m-end hit)
-                                (if (< m-end pat-len)
-                                    (let ((np (%advance-empty-pos sap m-end pat-len utf8)))
-                                      (slab-append-sap out sap m-end np)
-                                      (setf cursor np pos np))
-                                    (return))
-                                (setf min-next-pos m-end pos m-end)))
-                          (if (= m-end hit)
-                              (setf min-next-pos hit
-                                    pos (if (< hit pat-len)
-                                            (%advance-empty-pos sap hit pat-len utf8)
-                                            (return)))
-                              (setf pos m-end)))))))
-        (when matched-p
-          (slab-append-sap out sap cursor pat-len))))
+    (loop while (<= pos pat-len)
+          for hit = (search-sap re sap pos pat-len 0 pat-len pat-len regs)
+          do (unless hit (return))
+             (when (and first-regs (< (aref (the fixnum-vector first-regs) 0) 0))
+               (replace (the fixnum-vector first-regs) regs))
+             (let ((m-end (aref regs 1)))
+               (cond
+                 ((and (= m-end hit) (= hit min-next-pos))
+                  (if (< hit pat-len)
+                      (setf pos (%advance-empty-pos sap hit pat-len utf8))
+                      (return)))
+                 (t
+                  (incf occ)
+                  (if (if global-p (>= occ nth) (= occ nth))
+                      (progn
+                        (setf matched-p t)
+                        (slab-append-sap out sap cursor hit)
+                        (if (sspec-dynamic-rep-p spec)
+                            (emit-replacement out sap (sspec-rep-ops spec) regs utf8)
+                            (slab-append-u8 out (sspec-rep-bytes spec)))
+                        (setf cursor m-end)
+                        (unless global-p (return))
+                        (if (= m-end hit)
+                            (if (< m-end pat-len)
+                                (let ((np (%advance-empty-pos sap m-end pat-len utf8)))
+                                  (slab-append-sap out sap m-end np)
+                                  (setf cursor np pos np))
+                                (return))
+                            (setf min-next-pos m-end pos m-end)))
+                      (if (= m-end hit)
+                          (setf min-next-pos hit
+                                pos (if (< hit pat-len)
+                                        (%advance-empty-pos sap hit pat-len utf8)
+                                        (return)))
+                          (setf pos m-end)))))))
+    (when matched-p
+      (slab-append-sap out sap cursor pat-len))
     (if matched-p
         (values (slab-buf out) (slab-len out) t)
-        (values pat-buf pat-len nil))))
+        (values nil pat-len nil))))
 
 (defun %apply-y-to-buf (y-arg pat-buf pat-len utf8)
   "Apply y/// transliteration Y-ARG to PAT-BUF[0..PAT-LEN); returns (VALUES BUF LEN)."
@@ -365,6 +364,10 @@ shared external write/read/exec file ordering dependencies."
   (pat-has-delim t :type boolean)
   (first-delim -1 :type fixnum)
   (has-more-delims nil)
+  ;; When PAT-VIRTUAL-P, the pattern space is not in PAT-BUF: it is the
+  ;; PAT-END bytes of the input at PAT-VSTART, and no byte was copied.
+  (pat-virtual-p nil)
+  (pat-vstart 0 :type fixnum)
   ;; The input, from POS, and what the cycle that runs has done so far.
   (pos 0 :type fixnum)
   (append-queue nil)
@@ -433,6 +436,8 @@ IN-RANGE-VEC, END-LINE-VEC, WFILES and RFILES."
                      (pat-has-delim (vm-pat-has-delim ,vm))
                      (first-delim (vm-first-delim ,vm))
                      (has-more-delims (vm-has-more-delims ,vm))
+                     (pat-virtual-p (vm-pat-virtual-p ,vm))
+                     (pat-vstart (vm-pat-vstart ,vm))
                      (pos (vm-pos ,vm))
                      (append-queue (vm-append-queue ,vm))
                      (write-err (vm-write-err ,vm))
@@ -462,18 +467,55 @@ IN-RANGE-VEC, END-LINE-VEC, WFILES and RFILES."
                      (dbg-regs (vm-dbg-regs ,vm)))
      ,@body))
 
-(declaim (inline %normalize-pat %ensure-pat-fresh %read-next-line %set-pat-from
+(declaim (inline %materialize-pat %emit-pat-range %normalize-pat %ensure-pat-fresh %read-next-line %set-pat-from
                  %find-first-delim %maybe-flush-slab %cmd-active-fast-p
                  %resume-saved-cycle %cmd-delete-first-line %cmd-next-line
                  %add-next-line %cmd-append-next-line %copy-pat-to-hold
                  %append-pat-to-hold %copy-hold-to-pat %append-hold-to-pat
                  %exchange-pat-and-hold %cmd-s %cmd-y %run-command %run-cycle))
 
+(defun %materialize-pat-1 (vm)
+  (declare (type sed-vm-state vm)
+           (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (with-vm (vm)
+    (let ((n pat-end))
+      (declare (type fixnum n))
+      (when (> n (length pat-buf))
+        (setf pat-buf (make-array (max n (ash (length pat-buf) 1))
+                                  :element-type '(unsigned-byte 8))))
+      (when (plusp n)
+        (sb-kernel:copy-ub8-from-system-area sap pat-vstart pat-buf 0 n))
+      (setf pat-start 0
+            pat-virtual-p nil))))
+
+(defun %materialize-pat (vm)
+  "Copy the pattern space out of the input, if it is still there.  Do this
+before reading or changing PAT-BUF."
+  (declare (type sed-vm-state vm))
+  (when (vm-pat-virtual-p vm)
+    (%materialize-pat-1 vm)))
+
+(defun %emit-pat-range (vm start end delim-p)
+  "Write PAT-BUF[START..END), or the same bytes of a pattern space that is
+still in the input, to the output, and the delimiter when DELIM-P."
+  (declare (type sed-vm-state vm)
+           (type fixnum start end)
+           (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (with-vm (vm)
+    (cond
+      (pat-virtual-p
+       (slab-append-sap out-slab sap (+ pat-vstart start) (+ pat-vstart end))
+       (when delim-p
+         (slab-append-byte out-slab delim)))
+      (t
+       (%emit-pat-slice out-slab pat-buf start end delim-p delim)))))
+
 (defun %normalize-pat (vm)
   "Shift active pattern slice to offset 0 when non-zero."
   (declare (type sed-vm-state vm)
            (sb-ext:muffle-conditions sb-ext:compiler-note))
   (with-vm (vm)
+    (%materialize-pat vm)
     (when (plusp pat-start)
       (let ((n (- pat-end pat-start)))
         (declare (type fixnum n))
@@ -499,6 +541,7 @@ IN-RANGE-VEC, END-LINE-VEC, WFILES and RFILES."
            (sb-ext:muffle-conditions sb-ext:compiler-note))
   (with-vm (vm)
     (declare (type fixnum extra))
+    (%materialize-pat vm)
     (when (> (+ pat-end extra) (length pat-buf))
       (%normalize-pat vm)
       (when (> (+ pat-end extra) (length pat-buf))
@@ -527,7 +570,9 @@ IN-RANGE-VEC, END-LINE-VEC, WFILES and RFILES."
   (with-vm (vm)
     (if (>= first-delim -1)
         first-delim
-        (let ((nl (simd-find-u8-ub8-forward pat-buf pat-start pat-end delim)))
+        (let ((nl (progn
+                    (%materialize-pat vm)
+                    (simd-find-u8-ub8-forward pat-buf pat-start pat-end delim))))
           (declare (type fixnum nl))
           (setf first-delim nl)
           nl))))
@@ -545,11 +590,16 @@ IN-RANGE-VEC, END-LINE-VEC, WFILES and RFILES."
               (eq (sed-addr-kind a1) :last))
          (let ((hit (and (>= pos len) last-file-p)))
            (if (sed-cmd-negated cmd) (not hit) hit)))
-        (t
-         (%normalize-pat vm)
+        (pat-virtual-p
          (%cmd-active-p cmd pc in-range-vec end-line-vec
                         line-no (and (>= pos len) last-file-p)
-                        pat-buf pat-end regs))))))
+                        (sb-sys:sap+ sap pat-vstart) pat-end regs))
+        (t
+         (%normalize-pat vm)
+         (sb-sys:with-pinned-objects (pat-buf)
+           (%cmd-active-p cmd pc in-range-vec end-line-vec
+                          line-no (and (>= pos len) last-file-p)
+                          (sb-sys:vector-sap pat-buf) pat-end regs)))))))
 
 (defun %get-write-stream (vm fname)
   (declare (type sed-vm-state vm)
@@ -567,6 +617,7 @@ IN-RANGE-VEC, END-LINE-VEC, WFILES and RFILES."
            (sb-ext:muffle-conditions sb-ext:compiler-note))
   (with-vm (vm)
     (declare (type fixnum s e))
+    (%materialize-pat vm)
     (when (plusp (length (the string fname)))
       (let ((st (%get-write-stream vm fname)))
         (when (> e s)
@@ -599,14 +650,18 @@ IN-RANGE-VEC, END-LINE-VEC, WFILES and RFILES."
            (clen (- cend pos)))
       (declare (type fixnum nl cend clen))
       (incf line-no)
-      (%ensure-pat-fresh vm clen)
-      (when (plusp clen)
-        (sb-kernel:copy-ub8-from-system-area sap pos pat-buf 0 clen))
-      (setf pat-end clen
+      ;; Leave the line where it is: the pattern space is a view of it until
+      ;; a command needs a copy.
+      (setf pat-vstart pos
+            pat-virtual-p t
+            pat-start 0
+            pat-end clen
             pat-has-delim (>= nl 0)
             first-delim -1
             has-more-delims nil
             pos (if (< nl 0) len (1+ nl)))
+      (when dbg
+        (%materialize-pat vm))
       t)))
 
 (defun %defer-cycle (vm at flag)
@@ -650,7 +705,9 @@ IN-RANGE-VEC, END-LINE-VEC, WFILES and RFILES."
             (setf write-err werr quit-p t))))
       (setf (slab-len out-slab) 0)
       (when release-mmap-p
-        (setf released-to (%release-mmap-prefix sap released-to pos))))))
+        (setf released-to
+              (%release-mmap-prefix sap released-to
+                                    (if pat-virtual-p pat-vstart pos)))))))
 
 (defun %set-pat-from (vm src n)
   (declare (type sed-vm-state vm)
@@ -662,6 +719,7 @@ IN-RANGE-VEC, END-LINE-VEC, WFILES and RFILES."
     (when (plusp n)
       (replace pat-buf src :end2 n))
     (setf pat-end n
+          pat-virtual-p nil
           first-delim -2
           has-more-delims t)))
 
@@ -669,6 +727,7 @@ IN-RANGE-VEC, END-LINE-VEC, WFILES and RFILES."
   (declare (type sed-vm-state vm)
            (sb-ext:muffle-conditions sb-ext:compiler-note))
   (with-vm (vm)
+    (%materialize-pat vm)
     (let* ((cmd-bytes (subseq pat-buf pat-start pat-end))
            (out (%run-shell-command cmd-bytes))
            (olen (length out)))
@@ -720,8 +779,7 @@ IN-RANGE-VEC, END-LINE-VEC, WFILES and RFILES."
             dbg-quit t)
       (return-from %cmd-next-line t))
     (unless quiet
-      (%emit-pat-slice out-slab pat-buf pat-start pat-end
-                       pat-has-delim delim))
+      (%emit-pat-range vm pat-start pat-end pat-has-delim))
     (%flush-append-queue vm)
     (unless (%read-next-line vm)
       (setf suppress-autoprint t)
@@ -776,8 +834,7 @@ IN-RANGE-VEC, END-LINE-VEC, WFILES and RFILES."
         (debug-emit out-slab (format nil "END-OF-CYCLE:~%"))
         (setf dbg-quit t))
       (unless (or quiet posix)
-        (%emit-pat-slice out-slab pat-buf pat-start pat-end
-                         pat-has-delim delim))
+        (%emit-pat-range vm pat-start pat-end pat-has-delim))
       (setf suppress-autoprint t)
       (return-from %cmd-append-next-line t))
     (%add-next-line vm)
@@ -791,7 +848,9 @@ IN-RANGE-VEC, END-LINE-VEC, WFILES and RFILES."
       (declare (type fixnum n))
       (%ensure-hold vm n)
       (when (plusp n)
-        (replace hold-buf pat-buf :start2 pat-start :end2 pat-end))
+        (if pat-virtual-p
+            (sb-kernel:copy-ub8-from-system-area sap pat-vstart hold-buf 0 n)
+            (replace hold-buf pat-buf :start2 pat-start :end2 pat-end)))
       (setf hold-len n))))
 
 (defun %append-pat-to-hold (vm)
@@ -804,9 +863,12 @@ IN-RANGE-VEC, END-LINE-VEC, WFILES and RFILES."
       (%ensure-hold vm new-len)
       (setf (aref hold-buf hold-len) delim)
       (when (plusp n)
-        (replace hold-buf pat-buf
-                 :start1 (1+ hold-len)
-                 :start2 pat-start :end2 pat-end))
+        (if pat-virtual-p
+            (sb-kernel:copy-ub8-from-system-area
+             sap pat-vstart hold-buf (1+ hold-len) n)
+            (replace hold-buf pat-buf
+                     :start1 (1+ hold-len)
+                     :start2 pat-start :end2 pat-end)))
       (setf hold-len new-len))))
 
 (defun %copy-hold-to-pat (vm)
@@ -844,14 +906,19 @@ nothing."
   (declare (type sed-vm-state vm)
            (sb-ext:muffle-conditions sb-ext:compiler-note))
   (with-vm (vm)
-    (%normalize-pat vm)
+    ;; A pattern space that is still in the input is matched there.
+    (unless pat-virtual-p
+      (%normalize-pat vm))
     (let ((spec (sed-cmd-arg cmd)))
       (when dbg
         (setf (aref dbg-regs 0) -1))
       (multiple-value-bind (nb nlen matched)
-          (%apply-subst-to-buf spec pat-buf pat-end
-                               regs utf8 subst-slab
-                               dbg-regs)
+          (if pat-virtual-p
+              (%apply-subst spec (sb-sys:sap+ sap pat-vstart) pat-end
+                            regs utf8 subst-slab dbg-regs)
+              (sb-sys:with-pinned-objects (pat-buf)
+                (%apply-subst spec (sb-sys:vector-sap pat-buf) pat-end
+                              regs utf8 subst-slab dbg-regs)))
         (when (and dbg (not matched) (sspec-regexp spec)
                    (>= (aref dbg-regs 0) 0))
           (debug-registers
@@ -873,6 +940,7 @@ nothing."
                 pat-buf nb
                 pat-start 0
                 pat-end nlen
+                pat-virtual-p nil
                 first-delim -2
                 has-more-delims t)
           (when (sspec-exec-p spec)
@@ -912,16 +980,14 @@ nothing."
                (return-from %run-command -1)
                (setf pc 0)))
       (#\p
-       (%emit-pat-slice out-slab pat-buf pat-start pat-end
-                        pat-has-delim delim)
+       (%emit-pat-range vm pat-start pat-end pat-has-delim)
        (incf pc))
       (#\P
        (let ((nl (%find-first-delim vm)))
          (declare (type fixnum nl))
-         (%emit-pat-slice out-slab pat-buf pat-start
+         (%emit-pat-range vm pat-start
                           (if (< nl 0) pat-end nl)
-                          (if (< nl 0) pat-has-delim t)
-                          delim))
+                          (if (< nl 0) pat-has-delim t)))
        (incf pc))
       (#\l
        (%normalize-pat vm)
@@ -955,6 +1021,7 @@ nothing."
       (#\z
        (setf pat-start 0
              pat-end 0
+             pat-virtual-p nil
              first-delim -1
              has-more-delims nil)
        (incf pc))
@@ -1069,8 +1136,7 @@ nothing."
         (unless dbg-quit
           (debug-emit out-slab (format nil "END-OF-CYCLE:~%"))))
       (unless (or quiet suppress-autoprint write-err)
-        (%emit-pat-slice out-slab pat-buf pat-start pat-end
-                         pat-has-delim delim))
+        (%emit-pat-range vm pat-start pat-end pat-has-delim))
       (%flush-append-queue vm)
       (%maybe-flush-slab vm))))
 
@@ -1109,6 +1175,7 @@ nothing."
           (vm-pat-has-delim vm) t
           (vm-first-delim vm) -1
           (vm-has-more-delims vm) nil
+          (vm-pat-virtual-p vm) nil
           (vm-pos vm) 0
           (vm-append-queue vm) nil
           (vm-write-err vm) nil
