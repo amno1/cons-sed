@@ -2544,6 +2544,18 @@ or the target line begins at/past END."
        (declare (type fixnum off rem))
        (if (or (plusp rem) (>= off end)) -1 off)))))
 
+(defmacro do-step-targets ((next-pos sap pos end delim target lno) &body body)
+  "Run BODY for each line a step selects, with NEXT-POS bound to the offset
+where the line TARGET starts in SAP[POS..END).  LNO is the number of the line
+at POS.  BODY updates POS, LNO and TARGET.  The loop ends when no target line
+is left."
+  `(loop
+     (let ((,next-pos (%skip-delims-sap ,sap ,pos ,end ,delim (- ,target ,lno))))
+       (declare (type fixnum ,next-pos))
+       (when (< ,next-pos 0)
+         (return))
+       ,@body)))
+
 (defun %sed-step-filename-writev (sap len delim start step start-line out-fd
                                   filename-bytes release-mmap-p)
   "Zero-copy writev(2) single-pass fast path for non-quiet `start~step F`."
@@ -2884,7 +2896,6 @@ for non-quiet `start~step F`. Zero slab copy, bounded 8 MiB worker lookahead."
                          (ignore-errors (wait-lease lease))))))))))
       (release-workers lease))))
 
-;; TODO: refactor
 (defun %sed-step-small-span (in-sap cs ce delim start step lno slab
                              &optional out-fd (flush-at (* 1024 1024)) release-mmap-p)
   "Single-loop SIMD bitmask extractor for `-n start~step p` with small STEP (<= 32)."
@@ -2909,70 +2920,78 @@ for non-quiet `start~step F`. Zero slab copy, bounded 8 MiB worker lookahead."
                    (return-from %sed-step-small-span werr)))
                (slab-reset slab)
                (when release-mmap-p
-                 (setf released-to (%release-mmap-prefix in-sap released-to done-pos))))))
-      (declare (inline maybe-flush))
-      #.(let ((width (regex-simd-width 1)))
-          (when (plusp width)
-            `(when (>= (- ce cs) ,width)
-               (let ((delim-v (%broadcast-8 delim)))
-                 (loop while (<= (+ i ,width) ce)
-                       do (let* ((m (the (unsigned-byte 64)
-                                         (%mask-8= (%load-8 in-sap i) delim-v)))
-                                 (cnt (fpopcount m)))
-                            (declare (type (unsigned-byte 64) m)
-                                     (type fixnum cnt))
-                            (cond
-                              ((zerop cnt))
-                              ((and (plusp rem) (< cnt rem))
-                               (decf rem cnt))
-                              (t
-                               (let ((bits-left cnt))
-                                 (declare (type fixnum bits-left))
-                                 (loop while (plusp m)
-                                       do (cond
-                                            ((zerop rem)
-                                             (let ((nl (+ i (the (mod 64) (ftzcnt m)))))
-                                               (declare (type fixnum nl))
-                                               (slab-append-sap slab in-sap line-start (1+ nl))
-                                               (setf line-start (1+ nl)
-                                                     rem (1- step)
-                                                     m (logand m (1- m)))
-                                               (decf bits-left)
-                                               (maybe-flush line-start)))
-                                            ((< bits-left rem)
-                                             (decf rem bits-left)
-                                             (return))
-                                            (t
-                                             (loop repeat (1- rem)
-                                                   do (setf m (logand m (1- m))))
-                                             (let ((nl (+ i (the (mod 64) (ftzcnt m)))))
-                                               (declare (type fixnum nl))
-                                               (setf line-start (1+ nl)
-                                                     m (logand m (1- m)))
-                                               (decf bits-left rem)
-                                               (setf rem 0)))))))))
-                          (incf i ,width))))))
-      (loop while (< i ce)
-            do (when (= (sb-sys:sap-ref-8 in-sap i) delim)
-                 (if (zerop rem)
-                     (progn
-                       (slab-append-sap slab in-sap line-start (1+ i))
-                       (setf line-start (1+ i)
-                             rem (1- step))
-                       (maybe-flush line-start))
-                     (progn
-                       (decf rem)
-                       (when (zerop rem)
-                         (setf line-start (1+ i))))))
-               (incf i))
-      (when (and (zerop rem) (< line-start ce))
-        (slab-append-sap slab in-sap line-start ce))
-      (when (and out-fd (plusp (slab-len slab)))
-        (let ((werr (%flush-slab (the fixnum out-fd) slab)))
-          (when werr
-            (return-from %sed-step-small-span werr)))
-        (slab-reset slab))
-      nil)))
+                 (setf released-to (%release-mmap-prefix in-sap released-to done-pos)))))
+           (select-line (nl)
+             ;; The line that ends at the delimiter NL is selected.
+             (declare (type fixnum nl))
+             (slab-append-sap slab in-sap line-start (1+ nl))
+             (setf line-start (1+ nl)
+                   rem (1- step))))
+      (declare (inline maybe-flush select-line))
+      (flet ((scan-mask (m cnt base)
+               ;; M has a bit set for each delimiter in the vector at BASE,
+               ;; and CNT is the number of them.  REM counts the delimiters
+               ;; to pass before the next selected line ends.
+               (declare (type (unsigned-byte 64) m)
+                        (type fixnum cnt base))
+               (cond
+                 ((zerop cnt))
+                 ((and (plusp rem) (< cnt rem))
+                  (decf rem cnt))
+                 (t
+                  (let ((bits-left cnt))
+                    (declare (type fixnum bits-left))
+                    (loop while (plusp m)
+                          do (cond
+                               ((zerop rem)
+                                (select-line (+ base (the (mod 64) (ftzcnt m))))
+                                (setf m (logand m (1- m)))
+                                (decf bits-left)
+                                (maybe-flush line-start))
+                               ((< bits-left rem)
+                                (decf rem bits-left)
+                                (return))
+                               (t
+                                ;; Drop REM - 1 delimiters; the next one ends
+                                ;; a line that is not selected.
+                                (loop repeat (1- rem)
+                                      do (setf m (logand m (1- m))))
+                                (setf line-start
+                                      (1+ (+ base (the (mod 64) (ftzcnt m))))
+                                      m (logand m (1- m)))
+                                (decf bits-left rem)
+                                (setf rem 0)))))))))
+        (declare (inline scan-mask)
+                 (ignorable (function scan-mask)))
+        #.(let ((width (regex-simd-width 1)))
+            (when (plusp width)
+              `(when (>= (- ce cs) ,width)
+                 (let ((delim-v (%broadcast-8 delim)))
+                   (loop while (<= (+ i ,width) ce)
+                         do (let ((m (the (unsigned-byte 64)
+                                          (%mask-8= (%load-8 in-sap i) delim-v))))
+                              (declare (type (unsigned-byte 64) m))
+                              (scan-mask m (fpopcount m) i))
+                            (incf i ,width))))))
+        (loop while (< i ce)
+              do (when (= (sb-sys:sap-ref-8 in-sap i) delim)
+                   (cond
+                     ((zerop rem)
+                      (select-line i)
+                      (maybe-flush line-start))
+                     (t
+                      (decf rem)
+                      (when (zerop rem)
+                        (setf line-start (1+ i))))))
+                 (incf i))
+        (when (and (zerop rem) (< line-start ce))
+          (slab-append-sap slab in-sap line-start ce))
+        (when (and out-fd (plusp (slab-len slab)))
+          (let ((werr (%flush-slab (the fixnum out-fd) slab)))
+            (when werr
+              (return-from %sed-step-small-span werr)))
+          (slab-reset slab))
+        nil))))
 
 (defun %sed-step-chunk-jump (in-sap cs ce delim start step lno slab filename-bytes quiet-p)
   "Jumping or small-step SIMD extractor over line-aligned SAP[CS..CE) from 1-based LNO."
@@ -2988,44 +3007,40 @@ for non-quiet `start~step F`. Zero slab copy, bounded 8 MiB worker lookahead."
         (pos cs)
         (cursor cs))
     (declare (type fixnum target pos cursor))
-    (if filename-bytes
-        (let ((fbytes (the ub8-vector filename-bytes)))
-          ;; TODO: this looks very similar to loop below in this same function -
-          ;; can we refactor that into an inline function or a label?
-          (loop
-            (let ((next-pos (%skip-delims-sap in-sap pos ce delim (- target lno))))
-              (declare (type fixnum next-pos))
-              (when (< next-pos 0)
-                (return))
-              (setf pos next-pos
-                    lno target)
-              (unless quiet-p
-                (when (> pos cursor)
-                  (slab-append-sap slab in-sap cursor pos))
-                (setf cursor pos))
-              (slab-append-u8 slab fbytes)
-              (slab-append-byte slab delim)
-              (incf target step)))
-          (unless quiet-p
-            (if (= cursor cs)
-                (slab-set-passthrough slab in-sap cs ce)
-                (slab-append-sap slab in-sap cursor ce))))
-        (loop
-          (let ((next-pos (%skip-delims-sap in-sap pos ce delim (- target lno))))
-            (declare (type fixnum next-pos))
-            (when (< next-pos 0)
-              (return))
-            (let* ((nl (simd-find-u8-sap-forward in-sap next-pos ce delim))
-                   (le (if (< nl 0) ce (1+ nl))))
-              (declare (type fixnum nl le))
-              (slab-append-sap slab in-sap next-pos le)
-              (setf pos le
-                    lno (1+ target)
-                    target (+ target step))
-              (when (>= pos ce)
-                (return))))))))
+    (flet ((print-file-names ()
+             ;; Put the file name before each target line, and keep the
+             ;; lines between them unless QUIET-P.
+             (let ((fbytes (the ub8-vector filename-bytes)))
+               (do-step-targets (next-pos in-sap pos ce delim target lno)
+                 (setf pos next-pos
+                       lno target)
+                 (unless quiet-p
+                   (when (> pos cursor)
+                     (slab-append-sap slab in-sap cursor pos))
+                   (setf cursor pos))
+                 (slab-append-u8 slab fbytes)
+                 (slab-append-byte slab delim)
+                 (incf target step))
+               (unless quiet-p
+                 (if (= cursor cs)
+                     (slab-set-passthrough slab in-sap cs ce)
+                     (slab-append-sap slab in-sap cursor ce)))))
+           (print-target-lines ()
+             ;; Keep only the target lines.
+             (do-step-targets (next-pos in-sap pos ce delim target lno)
+               (let* ((nl (simd-find-u8-sap-forward in-sap next-pos ce delim))
+                      (le (if (< nl 0) ce (1+ nl))))
+                 (declare (type fixnum nl le))
+                 (slab-append-sap slab in-sap next-pos le)
+                 (setf pos le
+                       lno (1+ target)
+                       target (+ target step))
+                 (when (>= pos ce)
+                   (return))))))
+      (if filename-bytes
+          (print-file-names)
+          (print-target-lines)))))
 
-;; TODO: refactor
 (defun %sed-step-serial (sap len delim start step start-line out-fd
                          filename-bytes quiet-p release-mmap-p)
   "Single-pass step executor: writev for large-step F, SIMD bitmask for small-step p,
@@ -3058,48 +3073,47 @@ and jumping skip for large-step p."
                (slab-reset slab)
                (when release-mmap-p
                  (setf released-to (%release-mmap-prefix sap released-to done-pos)))))
-        (if filename-bytes
-            (let ((fbytes (the ub8-vector filename-bytes)))
-              (loop
-                (let ((next-pos (%skip-delims-sap sap pos len delim (- target lno))))
-                  (declare (type fixnum next-pos))
-                  (when (< next-pos 0)
-                    (return))
-                  (setf pos next-pos
-                        lno target)
-                  (unless quiet-p
-                    (when (> pos cursor)
-                      (slab-append-sap slab sap cursor pos))
-                    (setf cursor pos))
-                  (slab-append-u8 slab fbytes)
-                  (slab-append-byte slab delim)
-                  (when (>= (slab-len slab) flush-at)
-                    (flush-now pos))
-                  (incf target step)))
-              (when (plusp (slab-len slab))
-                (flush-now cursor))
-              (when (and (not quiet-p) (< cursor len))
-                (%write-sap-streaming out-fd sap cursor len :release-mmap-p release-mmap-p)))
-            (progn
-              (loop
-                (let ((next-pos (%skip-delims-sap sap pos len delim (- target lno))))
-                  (declare (type fixnum next-pos))
-                  (when (< next-pos 0)
-                    (return))
-                  (let* ((nl (simd-find-u8-sap-forward sap next-pos len delim))
-                         (le (if (< nl 0) len (1+ nl))))
-                    (declare (type fixnum nl le))
-                    (slab-append-sap slab sap next-pos le)
-                    (when (>= (slab-len slab) flush-at)
-                      (flush-now le))
-                    (setf pos le
-                          lno (1+ target)
-                          target (+ target step))
-                    (when (>= pos len)
-                      (return)))))
-              (when (plusp (slab-len slab))
-                (flush-now len))
-              nil))))))
+        (flet ((print-file-names ()
+                 ;; Put the file name before each target line, and write the
+                 ;; lines between them unless QUIET-P.
+                 (let ((fbytes (the ub8-vector filename-bytes)))
+                   (do-step-targets (next-pos sap pos len delim target lno)
+                     (setf pos next-pos
+                           lno target)
+                     (unless quiet-p
+                       (when (> pos cursor)
+                         (slab-append-sap slab sap cursor pos))
+                       (setf cursor pos))
+                     (slab-append-u8 slab fbytes)
+                     (slab-append-byte slab delim)
+                     (when (>= (slab-len slab) flush-at)
+                       (flush-now pos))
+                     (incf target step)))
+                 (when (plusp (slab-len slab))
+                   (flush-now cursor))
+                 (when (and (not quiet-p) (< cursor len))
+                   (%write-sap-streaming out-fd sap cursor len
+                                         :release-mmap-p release-mmap-p)))
+               (print-target-lines ()
+                 ;; Write only the target lines.
+                 (do-step-targets (next-pos sap pos len delim target lno)
+                   (let* ((nl (simd-find-u8-sap-forward sap next-pos len delim))
+                          (le (if (< nl 0) len (1+ nl))))
+                     (declare (type fixnum nl le))
+                     (slab-append-sap slab sap next-pos le)
+                     (when (>= (slab-len slab) flush-at)
+                       (flush-now le))
+                     (setf pos le
+                           lno (1+ target)
+                           target (+ target step))
+                     (when (>= pos len)
+                       (return))))
+                 (when (plusp (slab-len slab))
+                   (flush-now len))
+                 nil))
+          (if filename-bytes
+              (print-file-names)
+              (print-target-lines)))))))
 
 (defun sed-step-sap (sap len delim start step out-fd
                      &key (threads (ncpus)) (start-line 1)
