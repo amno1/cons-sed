@@ -237,9 +237,7 @@ the expression number or the file name, to say where an error happened."
 
 (defun %regexp-message (message)
   "MESSAGE of a regexp error, in GNU sed's words."
-  ;; Error path only; speed does not matter.
-  (declare (type simple-string message)
-           (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (declare (type (simple-array character (*)) message))
   (if (string= message "Unmatched { or \\{")
       "Unmatched \\{"
       message))
