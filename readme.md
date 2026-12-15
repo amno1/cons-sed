@@ -102,8 +102,6 @@ as well. The script may be `nil` when they give it. A bad option signals
 - `--debug` prints the canonical program and traces each cycle like GNU
   `sed`, and runs the general interpreter, not the fast paths. With `-i` the
   trace goes into the edited file.
-- `N` at the end of a file does not read the first line of the next file, as
-  GNU `sed` does.
 - Error messages are in English only. GNU translates them.
 - The commands, addresses, `s` flags and escapes (`\xHH`, `\oNNN`, `\dNNN`,
   `\cX`) match GNU `sed` 4.10, and so do the error messages with where in the

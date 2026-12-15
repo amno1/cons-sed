@@ -171,6 +171,7 @@
    #:close-vm-state-files
    #:vm-line-no
    #:vm-quit-p
+   #:vm-resume-pc
    #:vm-exit-code
    #:compile-sed-program
    #:run-program-on-sap

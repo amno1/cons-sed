@@ -339,6 +339,10 @@ files use read(2), larger files use mmap check-only or direct equal-length patch
             (ignore-errors (sb-posix:unlink tmp-path))))
         status))))
 
+(defun %finish-resumed-cycle (program state out-fd)
+  "Run the cycle STATE kept for the next input, now that there is none."
+  (sed.api::%execute-general-vm program (sb-sys:int-sap 0) 0 out-fd state t))
+
 (defun %process-stream-file (program path out-fd threads
                              &key state (last-file-p t) unbuffered)
   "Process a single streaming file PATH (or \"-\" for stdin) to OUT-FD."
@@ -587,6 +591,9 @@ files 1..N-1 stage into per-file memory/unlinked fds flushed in exact file order
                             ((not (zerop rc)) (setf status rc)))
                           (when (and state (vm-quit-p state))
                             (return-from run (vm-exit-code state)))))
+            (when (and state (vm-resume-pc state))
+              ;; The inputs after the last cycle gave no line to finish it.
+              (%finish-resumed-cycle program state out-fd))
             (close-vm-state-files state))
           status))))
 

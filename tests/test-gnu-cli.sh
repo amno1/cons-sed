@@ -281,6 +281,20 @@ for e in '2,4p;N' '2,3p;N' '2,/4/p;n' '2,4d;n' '3,5{p;N}' '2,+1p;N' '2,+0p;N' '4
   check C six.txt "$e"
 done
 
+# n and N at the end of a file go on into the next one; t forgets earlier s.
+printf 'x\ny\n' > two.txt
+printf 'nonl' > nonl.txt
+for e in '$!N;s/\n/+/' 'N;N;s/\n/+/g' 'n;d' '$!N;P;D' 'N;l' 'N;N;N;N;N;N;N' \
+         '$!N;F' 'a X' 's/a/Q/;N;t e;s/$/!/;:e' '$!{n;n}'; do
+  check C sample.txt "$e" six.txt two.txt
+  check C sample.txt -n "$e" six.txt two.txt
+done
+check C sample.txt 'N;s/\n/+/' six.txt empty two.txt
+check C sample.txt '$!N;s/\n/+/' nonl.txt two.txt
+check C sample.txt -s 'N;s/\n/+/' six.txt two.txt
+check C sample.txt 's/a/Q/;n;t e;s/$/!/;:e' six.txt
+check C sample.txt --debug 'N;P;D' six.txt two.txt
+
 out=$("$BIN/sed" --version); rc=$?
 [ "$rc" = 0 ] && [[ "$out" == sed* ]] && pass=$((pass + 1)) || {
   fail=$((fail + 1))

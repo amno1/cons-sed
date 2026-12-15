@@ -155,7 +155,14 @@ Returns (VALUES STDOUT-UB8-VECTOR EXIT-CODE)."
   (write-files nil)
   (read-files nil)
   (exit-code 0 :type fixnum)
-  (quit-p nil :type boolean))
+  (quit-p nil :type boolean)
+  ;; A cycle that n or N could not finish, because the file ended and more
+  ;; input follows: the index of that command, the pattern space, the
+  ;; branch flag and the lines queued for the end of the cycle.
+  (resume-pc nil :type (or null fixnum))
+  (resume-pat nil :type (or null ub8-vector))
+  (resume-flag nil)
+  (resume-queue nil))
 
 (defun close-vm-state-files (state)
   "Flush and close any open r/R/w/W file streams held in STATE."
@@ -1433,6 +1440,8 @@ Returns (VALUES EXIT-STATUS LAST-LINE-NO QUIT-P WRITE-ERRNO)."
          (exit-code (if state (vm-exit-code state) 0))
          (quit-p (if state (vm-quit-p state) nil))
          (write-err nil)
+         (resume-pc nil)
+         (resume-flag nil)
          (dbg (when (sed-program-debug program)
                 (make-debug-state-for program)))
          (dbg-regs (make-array (length regs) :element-type 'fixnum
@@ -1545,6 +1554,17 @@ Returns (VALUES EXIT-STATUS LAST-LINE-NO QUIT-P WRITE-ERRNO)."
                             has-more-delims nil
                             pos (if (< nl 0) len (1+ nl)))
                       t))
+                  (defer-cycle (at flag)
+                    "Keep the cycle for the next input when more follows."
+                    (declare (type fixnum at))
+                    (when (and state (not last-file-p))
+                      (normalize-pat)
+                      (setf (vm-resume-pc state) at
+                            (vm-resume-pat state) (subseq pat-buf 0 pat-end)
+                            (vm-resume-flag state) flag
+                            (vm-resume-queue state) append-queue
+                            append-queue nil)
+                      t))
                   (flush-append-queue ()
                     (when append-queue
                       (dolist (item (nreverse append-queue))
@@ -1579,20 +1599,40 @@ Returns (VALUES EXIT-STATUS LAST-LINE-NO QUIT-P WRITE-ERRNO)."
                             first-delim -2
                             has-more-delims t))))
            (declare (inline cmd-active-fast-p find-first-delim maybe-flush-slab))
-           (loop while (and (not quit-p) (read-next-line))
-                 do (let ((pc 0)
+           (when (and state (vm-resume-pc state))
+             ;; Finish the cycle that n or N left at the end of the last file.
+             (let* ((saved (vm-resume-pat state))
+                    (n (length saved)))
+               (ensure-pat-fresh n)
+               (replace pat-buf saved)
+               (setf pat-end n
+                     pat-has-delim t
+                     first-delim -2
+                     has-more-delims t
+                     resume-pc (vm-resume-pc state)
+                     resume-flag (vm-resume-flag state)
+                     append-queue (vm-resume-queue state)
+                     (vm-resume-pc state) nil
+                     (vm-resume-pat state) nil
+                     (vm-resume-queue state) nil)))
+           (loop while (and (not quit-p) (or resume-pc (read-next-line)))
+                 do (let ((pc (or resume-pc 0))
+                          (resuming (and resume-pc t))
                           (suppress-autoprint nil)
-                          (subst-since-branch nil)
+                          (subst-since-branch resume-flag)
                           (dbg-quit nil))
                       (declare (type fixnum pc))
-                      (when dbg
+                      (setf resume-pc nil
+                            resume-flag nil)
+                      (when (and dbg (not resuming))
                         (debug-input out-slab filename line-no)
                         (debug-buffer out-slab "PATTERN: " pat-buf pat-start pat-end))
                       (loop while (and (< pc ncmds) (not write-err))
                             for cmd of-type sed-cmd = (svref cmds pc)
-                            do (when dbg
+                            do (when (and dbg (not resuming))
                                  (debug-visit out-slab dbg pc cmd))
-                               (if (not (cmd-active-fast-p cmd pc))
+                               (if (and (not resuming)
+                                        (not (cmd-active-fast-p cmd pc)))
                                    (setf pc (if (char= (sed-cmd-op cmd) #\{)
                                                 (the fixnum (sed-cmd-arg cmd))
                                                 (1+ pc)))
@@ -1643,6 +1683,10 @@ Returns (VALUES EXIT-STATUS LAST-LINE-NO QUIT-P WRITE-ERRNO)."
                                             suppress-autoprint t)
                                       (return))
                                      (#\n
+                                      (when (and (>= pos len) (defer-cycle pc subst-since-branch))
+                                        (setf suppress-autoprint t
+                                              dbg-quit t)
+                                        (return))
                                       (unless quiet
                                         (%emit-pat-slice out-slab pat-buf pat-start pat-end
                                                          pat-has-delim delim))
@@ -1650,8 +1694,13 @@ Returns (VALUES EXIT-STATUS LAST-LINE-NO QUIT-P WRITE-ERRNO)."
                                       (unless (read-next-line)
                                         (setf suppress-autoprint t)
                                         (return))
+                                      (setf subst-since-branch nil)
                                       (incf pc))
                                      (#\N
+                                      (when (and (>= pos len) (defer-cycle pc subst-since-branch))
+                                        (setf suppress-autoprint t
+                                              dbg-quit t)
+                                        (return))
                                       (when (>= pos len)
                                         (when dbg
                                           (debug-emit out-slab
@@ -1669,6 +1718,7 @@ Returns (VALUES EXIT-STATUS LAST-LINE-NO QUIT-P WRITE-ERRNO)."
                                              (add-len (+ (if old-delim 1 0) clen)))
                                         (declare (type fixnum nl cend clen add-len))
                                         (incf line-no)
+                                        (setf subst-since-branch nil)
                                         (ensure-pat-append add-len)
                                         (let ((sep-at pat-end))
                                           (declare (type fixnum sep-at))
@@ -1865,6 +1915,7 @@ Returns (VALUES EXIT-STATUS LAST-LINE-NO QUIT-P WRITE-ERRNO)."
                                       (debug-after out-slab (sed-cmd-op cmd)
                                                    pat-buf pat-start pat-end
                                                    hold-buf hold-len))))
+                            (setf resuming nil)
                             (maybe-flush-slab))
                       (when dbg
                         (when (>= pc ncmds)
