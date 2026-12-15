@@ -123,13 +123,14 @@ Returns (VALUES EXIT-STATUS KIND ERRNO)."
              (return-from %process-fd-streaming-fast
                (values +exit-fatal+ :read (errno))))))))))
 
-(defun execute-program-on-sap (program sap len out-fd
-                               &key (threads (min 8 (ncpus)))
-                                    state (last-file-p t)
-                                    release-mmap-p
-                                    in-fd
-                                    (filename "-"))
-  "Execute SED-PROGRAM over SAP[0..LEN) writing output to OUT-FD.
+(defun dispatch-program (program sap len out-fd
+                        &key (threads (min 8 (ncpus)))
+                             state (last-file-p t)
+                             release-mmap-p
+                             in-fd
+                             (filename "-"))
+  "Run SED-PROGRAM over SAP[0..LEN) writing output to OUT-FD. Uses a fast
+kernel if the script has one, else INTERPRET-PROGRAM.
 Returns (VALUES EXIT-STATUS WRITE-ERRNO QUIT-P)."
   (declare (type sed-program program)
            (type sb-sys:system-area-pointer sap)
@@ -329,10 +330,10 @@ Returns (VALUES EXIT-STATUS WRITE-ERRNO QUIT-P)."
   (let ((slab (make-out-slab :buf (make-array (max 4096 (min (* 2 1024 1024) len))
                                               :element-type '(unsigned-byte 8)))))
     (multiple-value-bind (rc next-line quit-p werr0)
-        (run-program-on-sap program sap len slab
-                            :state state :last-file-p last-file-p
-                            :out-fd out-fd :release-mmap-p release-mmap-p
-                            :filename filename)
+        (interpret-program program sap len slab
+                           :state state :last-file-p last-file-p
+                           :out-fd out-fd :release-mmap-p release-mmap-p
+                           :filename filename)
       (declare (ignore next-line))
       (let ((werr (or werr0
                       (when (plusp (slab-len slab))
@@ -1010,13 +1011,13 @@ Returns (VALUES EXIT-STATUS KIND ERRNO)."
                         (ignore-errors
                           (%madvise sap size +madv-hugepage+)))
                       (multiple-value-bind (rc werr)
-                          (execute-program-on-sap program sap size out-fd
-                                                  :threads threads
-                                                  :state state
-                                                  :last-file-p last-file-p
-                                                  :release-mmap-p (not partial-p)
-                                                  :in-fd in-fd
-                                                  :filename filename)
+                          (dispatch-program program sap size out-fd
+                                           :threads threads
+                                           :state state
+                                           :last-file-p last-file-p
+                                           :release-mmap-p (not partial-p)
+                                           :in-fd in-fd
+                                           :filename filename)
                         (values rc (when werr :write) werr)))
                  (ignore-errors (sb-posix:munmap sap size)))
                (multiple-value-bind (vec rerr) (read-all-fd in-fd)
@@ -1025,12 +1026,12 @@ Returns (VALUES EXIT-STATUS KIND ERRNO)."
                      (values +exit-fatal+ :read rerr)))
                  (sb-sys:with-pinned-objects (vec)
                    (multiple-value-bind (rc werr)
-                       (execute-program-on-sap program (sb-sys:vector-sap vec)
-                                               (length vec) out-fd
-                                               :threads threads
-                                               :state state
-                                               :last-file-p last-file-p
-                                               :filename filename)
+                       (dispatch-program program (sb-sys:vector-sap vec)
+                                        (length vec) out-fd
+                                        :threads threads
+                                        :state state
+                                        :last-file-p last-file-p
+                                        :filename filename)
                      (values rc (when werr :write) werr))))))))
       ((sed-program-fast-subst program)
        (%process-fd-streaming-fast (sed-program-fast-subst program) in-fd out-fd
@@ -1042,12 +1043,12 @@ Returns (VALUES EXIT-STATUS KIND ERRNO)."
              (values +exit-fatal+ :read rerr)))
          (sb-sys:with-pinned-objects (vec)
            (multiple-value-bind (rc werr)
-               (execute-program-on-sap program (sb-sys:vector-sap vec)
-                                       (length vec) out-fd
-                                       :threads threads
-                                       :state state
-                                       :last-file-p last-file-p
-                                       :filename filename)
+               (dispatch-program program (sb-sys:vector-sap vec)
+                                (length vec) out-fd
+                                :threads threads
+                                :state state
+                                :last-file-p last-file-p
+                                :filename filename)
              (values rc (when werr :write) werr))))))))
 
 ;;; Programmatic / REPL API
@@ -1107,7 +1108,7 @@ was an octet vector)."
                    (let ((slab (make-out-slab
                                 :buf (make-array (max 256 len)
                                                  :element-type '(unsigned-byte 8)))))
-                     (run-program-on-sap prog sap len slab)
+                     (interpret-program prog sap len slab)
                      (subseq (slab-buf slab) 0 (slab-len slab))))))))
     (if (stringp input)
         (sb-ext:octets-to-string out-bytes

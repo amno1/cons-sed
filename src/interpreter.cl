@@ -16,7 +16,7 @@
 ;;; Commentary:
 
 ;; Runs a `sed-program' over a buffer of lines, one cycle for each line:
-;; `run-program-on-sap' reads a line into the pattern space, runs the commands
+;; `interpret-program' reads a line into the pattern space, runs the commands
 ;; on it and writes the output to a slab.  Scripts that `script.cl' finds a
 ;; fast path for do not come here.
 
@@ -333,7 +333,7 @@ shared external write/read/exec file ordering dependencies."
 ;;; The interpreter state.  The first part lives as long as the input does,
 ;;; across files that are not separate and across streaming chunks.  The
 ;;; second part is for one cycle, and the third is set up at each call of
-;;; `run-program-on-sap'.
+;;; `interpret-program'.
 
 (declaim (sb-ext:muffle-conditions sb-ext:compiler-note))
 (defstruct (sed-vm-state (:conc-name vm-) (:copier nil))
@@ -1142,7 +1142,7 @@ nothing."
 
 (defun %start-run (vm program sap len out-slab last-file-p out-fd
                    release-mmap-p filename persistent-p)
-  "Set up VM for a call of `run-program-on-sap'."
+  "Set up VM for a call of `interpret-program'."
   (declare (type sed-vm-state vm)
            (type sed-program program)
            (type fixnum len))
@@ -1220,9 +1220,9 @@ continued in a later call."
      (maphash (lambda (k s) (declare (ignore k)) (when s (ignore-errors (close s))))
               (vm-read-files vm)))))
 
-(defun run-program-on-sap (program sap len out-slab
-                           &key (start-line 1) state (last-file-p t)
-                                out-fd release-mmap-p (filename "-"))
+(defun interpret-program (program sap len out-slab
+                          &key (start-line 1) state (last-file-p t)
+                               out-fd release-mmap-p (filename "-"))
   "Execute general SED-PROGRAM over SAP[0..LEN) appending output into OUT-SLAB.
 When OUT-FD is non-NIL, flushes OUT-SLAB in 2 MiB chunks to bound memory on large files.
 Returns (VALUES EXIT-STATUS LAST-LINE-NO QUIT-P WRITE-ERRNO)."

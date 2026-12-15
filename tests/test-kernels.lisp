@@ -209,23 +209,23 @@
         ;; Parallel filter (/WARN/d), head (-n 1,5p), tail (-n $p), range-subst (2,3s), and y///
         (let ((d-out (run-to-bytes
                       (lambda (fd)
-                        (execute-program-on-sap (compile-script "/WARN/d" :utf8 nil)
-                                                sap len fd :threads 4))))
+                        (dispatch-program (compile-script "/WARN/d" :utf8 nil)
+                                         sap len fd :threads 4))))
               (h-out (run-to-bytes
                       (lambda (fd)
-                        (execute-program-on-sap (compile-script "1,5p" :quiet t :utf8 nil)
-                                                sap len fd :threads 4))))
+                        (dispatch-program (compile-script "1,5p" :quiet t :utf8 nil)
+                                         sap len fd :threads 4))))
               (t-out (run-to-bytes
                       (lambda (fd)
-                        (execute-program-on-sap (compile-script "$p" :quiet t :utf8 nil)
-                                                sap len fd :threads 4))))
+                        (dispatch-program (compile-script "$p" :quiet t :utf8 nil)
+                                         sap len fd :threads 4))))
               (r-out (run-to-bytes
                       (lambda (fd)
-                        (execute-program-on-sap (compile-script "2,3s/INFO/OK/g" :utf8 nil)
-                                                sap len fd :threads 4))))
+                        (dispatch-program (compile-script "2,3s/INFO/OK/g" :utf8 nil)
+                                         sap len fd :threads 4))))
               (y-out (run-to-bytes
                       (lambda (fd)
-                        (execute-program-on-sap
+                        (dispatch-program
                          (compile-script "y/abcdefghijklmnopqrstuvwxyz/ABCDEFGHIJKLMNOPQRSTUVWXYZ/" :utf8 nil)
                          sap len fd :threads 4)))))
           (check (= (simd-count-u8-ub8 d-out 0 (length d-out) 10)
@@ -279,7 +279,7 @@
                      (vm-slab (make-out-slab :buf (make-array (max 64 (* 4 n))
                                                               :element-type '(unsigned-byte 8)))))
                 (sb-sys:with-pinned-objects (raw)
-                  (run-program-on-sap prog (sb-sys:vector-sap raw) n vm-slab))
+                  (interpret-program prog (sb-sys:vector-sap raw) n vm-slab))
                 ;; Compare fast path against general VM (on inputs where final newline isn't synthesized)
                 (when (and (plusp n) (= (aref raw (1- n)) 10))
                   (check (equalp fast-out (subseq (slab-buf vm-slab) 0 (slab-len vm-slab)))
@@ -464,7 +464,7 @@
       (let* ((sap (sb-sys:vector-sap bytes))
              (slab (make-out-slab :buf (make-array (+ len 1024) :element-type '(unsigned-byte 8))))
              (st (sed.api::make-sed-vm-state)))
-        (sed.api::run-program-on-sap prog sap len slab :state st :last-file-p t)
+        (sed.api::interpret-program prog sap len slab :state st :last-file-p t)
         (let ((vm-bytes (subseq (slab-buf slab) 0 (slab-len slab)))
               (par-path "/tmp/sed-range-test.out"))
           (unwind-protect
@@ -473,7 +473,7 @@
                                           (logior sb-posix:o-wronly sb-posix:o-creat sb-posix:o-trunc)
                                           #o600)))
                    (unwind-protect
-                        (execute-program-on-sap prog sap len fd :threads 4 :last-file-p t)
+                        (dispatch-program prog sap len fd :threads 4 :last-file-p t)
                      (sb-posix:close fd)))
                  (let ((par-bytes (with-open-file (in par-path :element-type '(unsigned-byte 8))
                                     (let ((b (make-array (file-length in) :element-type '(unsigned-byte 8))))

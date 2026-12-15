@@ -117,7 +117,7 @@
                                                                           sb-posix:o-trunc)
                                                                   #o600)))
                                            (unwind-protect
-                                                (sed.api:execute-program-on-sap prog sap size fd :threads 1)
+                                                (sed.api:dispatch-program prog sap size fd :threads 1)
                                              (sb-posix:close fd)))
                                          (with-open-file (in tpath :direction :input
                                                                    :element-type '(unsigned-byte 8))
@@ -130,10 +130,10 @@
                ;; Warmup once, then measure *rounds*
                (sb-sys:with-pinned-objects (buf)
                  (let ((sap (sb-sys:vector-sap buf)))
-                   (sed.api:execute-program-on-sap prog sap size null-fd :threads threads)
+                   (sed.api:dispatch-program prog sap size null-fd :threads threads)
                    (dotimes (k *rounds*)
                      (let ((t0 (now)))
-                       (sed.api:execute-program-on-sap prog sap size null-fd :threads threads)
+                       (sed.api:dispatch-program prog sap size null-fd :threads threads)
                        (let ((dt (- (now) t0)))
                          (when (< dt best-elapsed)
                            (setf best-elapsed dt)))))))

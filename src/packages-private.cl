@@ -159,9 +159,9 @@
    #:vm-resume-pc
    #:vm-exit-code
    #:compile-sed-program
-   #:run-program-on-sap
+   #:interpret-program
    #:debug-start
-   #:execute-program-on-sap
+   #:dispatch-program
    #:process-fd-mmap-or-read
 
    ;; Programmatic / REPL API
