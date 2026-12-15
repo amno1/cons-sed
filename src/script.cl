@@ -1381,7 +1381,6 @@ shared external write/read/exec file ordering dependencies."
 (declaim (ftype function make-debug-state-for debug-emit debug-input
                 debug-buffer debug-visit debug-arrive debug-registers
                 debug-after))
-
 (defun run-program-on-sap (program sap len out-slab
                            &key (start-line 1) state (last-file-p t)
                                 out-fd release-mmap-p (filename "-"))
@@ -1439,6 +1438,9 @@ Returns (VALUES EXIT-STATUS LAST-LINE-NO QUIT-P WRITE-ERRNO)."
          (write-err nil)
          (resume-pc nil)
          (resume-flag nil)
+         (suppress-autoprint nil)
+         (subst-since-branch nil)
+         (dbg-quit nil)
          (dbg (when (sed-program-debug program)
                 (make-debug-state-for program)))
          (dbg-regs (make-array (length regs) :element-type 'fixnum
@@ -1582,6 +1584,15 @@ Returns (VALUES EXIT-STATUS LAST-LINE-NO QUIT-P WRITE-ERRNO)."
                       (setf (slab-len out-slab) 0)
                       (when release-mmap-p
                         (setf released-to (%release-mmap-prefix sap released-to pos)))))
+                  (set-pat-from (src n)
+                    ;; Make the first N bytes of SRC the pattern space.
+                    (declare (type ub8-vector src) (type fixnum n))
+                    (ensure-pat-fresh n)
+                    (when (plusp n)
+                      (replace pat-buf src :end2 n))
+                    (setf pat-end n
+                          first-delim -2
+                          has-more-delims t))
                   (exec-pattern-space ()
                     (let* ((cmd-bytes (subseq pat-buf pat-start pat-end))
                            (out (%run-shell-command cmd-bytes))
@@ -1589,37 +1600,314 @@ Returns (VALUES EXIT-STATUS LAST-LINE-NO QUIT-P WRITE-ERRNO)."
                       ;; GNU sed strips one trailing newline (or delim) from command stdout.
                       (when (and (plusp olen) (= (aref out (1- olen)) delim))
                         (decf olen))
-                      (ensure-pat-fresh olen)
-                      (when (plusp olen)
-                        (replace pat-buf out :end2 olen))
-                      (setf pat-end olen
-                            first-delim -2
-                            has-more-delims t))))
-           (declare (inline cmd-active-fast-p find-first-delim maybe-flush-slab))
-           (when (and state (vm-resume-pc state))
-             ;; Finish the cycle that n or N left at the end of the last file.
-             (let* ((saved (vm-resume-pat state))
-                    (n (length saved)))
-               (ensure-pat-fresh n)
-               (replace pat-buf saved)
-               (setf pat-end n
-                     pat-has-delim t
-                     first-delim -2
-                     has-more-delims t
-                     resume-pc (vm-resume-pc state)
-                     resume-flag (vm-resume-flag state)
-                     append-queue (vm-resume-queue state)
-                     (vm-resume-pc state) nil
-                     (vm-resume-pat state) nil
-                     (vm-resume-queue state) nil)))
-           (loop while (and (not quit-p) (or resume-pc (read-next-line)))
-                 do (let ((pc (or resume-pc 0))
-                          (resuming (and resume-pc t))
-                          (suppress-autoprint nil)
-                          (subst-since-branch resume-flag)
-                          (dbg-quit nil))
+                      (set-pat-from out olen)))
+                  (resume-saved-cycle ()
+                    ;; Finish the cycle that n or N left at the end of the
+                    ;; last file.
+                    (let* ((saved (vm-resume-pat state))
+                           (n (length saved)))
+                      (set-pat-from saved n)
+                      (setf pat-has-delim t
+                            resume-pc (vm-resume-pc state)
+                            resume-flag (vm-resume-flag state)
+                            append-queue (vm-resume-queue state)
+                            (vm-resume-pc state) nil
+                            (vm-resume-pat state) nil
+                            (vm-resume-queue state) nil)))
+                  ;; The commands that take more than a few lines.  Those
+                  ;; that can end the cycle return true when they did.
+                  (cmd-delete-first-line ()
+                    (let ((nl (find-first-delim)))
+                      (declare (type fixnum nl))
+                      (cond
+                        ((< nl 0)
+                         (setf suppress-autoprint t
+                               dbg-quit t)
+                         t)
+                        (t
+                         (setf pat-start (1+ nl)
+                               first-delim (if has-more-delims -2 -1))
+                         nil))))
+                  (cmd-next-line (pc)
+                    (declare (type fixnum pc))
+                    (when (and (>= pos len) (defer-cycle pc subst-since-branch))
+                      (setf suppress-autoprint t
+                            dbg-quit t)
+                      (return-from cmd-next-line t))
+                    (unless quiet
+                      (%emit-pat-slice out-slab pat-buf pat-start pat-end
+                                       pat-has-delim delim))
+                    (flush-append-queue)
+                    (unless (read-next-line)
+                      (setf suppress-autoprint t)
+                      (return-from cmd-next-line t))
+                    (setf subst-since-branch nil)
+                    nil)
+                  (add-next-line ()
+                    ;; N: add the delimiter and the next line to the pattern space.
+                    (let* ((old-delim pat-has-delim)
+                           (nl (simd-find-u8-sap-forward sap pos len delim))
+                           (cend (if (< nl 0) len nl))
+                           (clen (- cend pos))
+                           (add-len (+ (if old-delim 1 0) clen)))
+                      (declare (type fixnum nl cend clen add-len))
+                      (incf line-no)
+                      (setf subst-since-branch nil)
+                      (ensure-pat-append add-len)
+                      (let ((sep-at pat-end))
+                        (declare (type fixnum sep-at))
+                        (when old-delim
+                          (setf (aref pat-buf sep-at) delim)
+                          (cond
+                            ((= first-delim -1)
+                             (setf first-delim sep-at
+                                   has-more-delims nil))
+                            ((>= first-delim 0)
+                             (setf has-more-delims t))))
+                        (when (plusp clen)
+                          (sb-kernel:copy-ub8-from-system-area
+                           sap pos pat-buf (+ sep-at (if old-delim 1 0)) clen))
+                        (setf pat-end (+ sep-at add-len)
+                              pat-has-delim (>= nl 0)
+                              pos (if (< nl 0) len (1+ nl))))))
+                  (cmd-append-next-line (pc)
+                    (declare (type fixnum pc))
+                    (when (and (>= pos len) (defer-cycle pc subst-since-branch))
+                      (setf suppress-autoprint t
+                            dbg-quit t)
+                      (return-from cmd-append-next-line t))
+                    (when (>= pos len)
+                      ;; No next line: GNU sed prints the pattern space and
+                      ;; exits, unless POSIXLY_CORRECT asks it not to.
+                      (when dbg
+                        (debug-emit out-slab (format nil "END-OF-CYCLE:~%"))
+                        (setf dbg-quit t))
+                      (unless (or quiet posix)
+                        (%emit-pat-slice out-slab pat-buf pat-start pat-end
+                                         pat-has-delim delim))
+                      (setf suppress-autoprint t)
+                      (return-from cmd-append-next-line t))
+                    (add-next-line)
+                    nil)
+                  (copy-pat-to-hold ()
+                    (let ((n (- pat-end pat-start)))
+                      (declare (type fixnum n))
+                      (ensure-hold n)
+                      (when (plusp n)
+                        (replace hold-buf pat-buf :start2 pat-start :end2 pat-end))
+                      (setf hold-len n)))
+                  (append-pat-to-hold ()
+                    (let* ((n (- pat-end pat-start))
+                           (new-len (+ hold-len 1 n)))
+                      (declare (type fixnum n new-len))
+                      (ensure-hold new-len)
+                      (setf (aref hold-buf hold-len) delim)
+                      (when (plusp n)
+                        (replace hold-buf pat-buf
+                                 :start1 (1+ hold-len)
+                                 :start2 pat-start :end2 pat-end))
+                      (setf hold-len new-len)))
+                  (copy-hold-to-pat ()
+                    (set-pat-from hold-buf hold-len))
+                  (append-hold-to-pat ()
+                    (ensure-pat-append (1+ hold-len))
+                    (setf (aref pat-buf pat-end) delim)
+                    (when (plusp hold-len)
+                      (replace pat-buf hold-buf
+                               :start1 (1+ pat-end) :end2 hold-len))
+                    (incf pat-end (1+ hold-len))
+                    (setf first-delim -2
+                          has-more-delims t))
+                  (exchange-pat-and-hold ()
+                    (let* ((n (- pat-end pat-start))
+                           (saved-pat (subseq pat-buf pat-start pat-end)))
+                      (declare (type fixnum n))
+                      (copy-hold-to-pat)
+                      (ensure-hold n)
+                      (when (plusp n)
+                        (replace hold-buf saved-pat :end2 n))
+                      (setf hold-len n)))
+                  (cmd-s (cmd)
+                    (normalize-pat)
+                    (let ((spec (sed-cmd-arg cmd)))
+                      (when dbg
+                        (setf (aref dbg-regs 0) -1))
+                      (multiple-value-bind (nb nlen matched)
+                          (%apply-subst-to-buf spec pat-buf pat-end
+                                               regs utf8 subst-slab
+                                               dbg-regs)
+                        (when (and dbg (not matched) (sspec-regexp spec)
+                                   (>= (aref dbg-regs 0) 0))
+                          (debug-registers
+                           out-slab dbg-regs
+                           (re-group-count (sspec-regexp spec))
+                           pat-buf))
+                        (when matched
+                          (when dbg
+                            (debug-registers
+                             out-slab dbg-regs
+                             (if (sspec-regexp spec)
+                                 (re-group-count (sspec-regexp spec))
+                                 0)
+                             pat-buf))
+                          (setf subst-since-branch t)
+                          (set-pat-from nb nlen)
+                          (when (sspec-exec-p spec)
+                            (exec-pattern-space))
+                          (when (sspec-print-p spec)
+                            (%emit-pat-slice out-slab pat-buf 0 pat-end
+                                             pat-has-delim delim))
+                          (when (sspec-write-file spec)
+                            (write-slice-to-file (sspec-write-file spec)
+                                                 0 pat-end pat-has-delim))))))
+                  (cmd-y (cmd)
+                    (normalize-pat)
+                    (multiple-value-bind (nb nlen)
+                        (%apply-y-to-buf (sed-cmd-arg cmd) pat-buf pat-end utf8)
+                      (if (eq nb pat-buf)
+                          (setf pat-end nlen
+                                first-delim -2
+                                has-more-delims t)
+                          (set-pat-from nb nlen))))
+                  (run-command (cmd pc)
+                    ;; Run CMD, which is at PC.  Return the next PC, or -1
+                    ;; when the cycle ends.
+                    (declare (type sed-cmd cmd) (type fixnum pc))
+                    (ecase (sed-cmd-op cmd)
+                      ((#\{ #\}) (incf pc))
+                      (#\d (setf suppress-autoprint t)
+                       (return-from run-command -1))
+                      (#\D (if (cmd-delete-first-line)
+                               (return-from run-command -1)
+                               (setf pc 0)))
+                      (#\p
+                       (%emit-pat-slice out-slab pat-buf pat-start pat-end
+                                        pat-has-delim delim)
+                       (incf pc))
+                      (#\P
+                       (let ((nl (find-first-delim)))
+                         (declare (type fixnum nl))
+                         (%emit-pat-slice out-slab pat-buf pat-start
+                                          (if (< nl 0) pat-end nl)
+                                          (if (< nl 0) pat-has-delim t)
+                                          delim))
+                       (incf pc))
+                      (#\l
+                       (normalize-pat)
+                       (%emit-l-escaped out-slab pat-buf pat-end
+                                        (sed-cmd-exit-code cmd) delim)
+                       (incf pc))
+                      (#\=
+                       (%emit-line-number out-slab line-no delim)
+                       (incf pc))
+                      (#\q
+                       (setf exit-code (sed-cmd-exit-code cmd) quit-p t
+                             dbg-quit t)
+                       (return-from run-command -1))
+                      (#\Q
+                       (setf exit-code (sed-cmd-exit-code cmd)
+                             quit-p t
+                             dbg-quit t
+                             suppress-autoprint t)
+                       (return-from run-command -1))
+                      (#\n (when (cmd-next-line pc)
+                             (return-from run-command -1))
+                       (incf pc))
+                      (#\N (when (cmd-append-next-line pc)
+                             (return-from run-command -1))
+                       (incf pc))
+                      (#\h (copy-pat-to-hold) (incf pc))
+                      (#\H (append-pat-to-hold) (incf pc))
+                      (#\g (copy-hold-to-pat) (incf pc))
+                      (#\G (append-hold-to-pat) (incf pc))
+                      (#\x (exchange-pat-and-hold) (incf pc))
+                      (#\z
+                       (setf pat-start 0
+                             pat-end 0
+                             first-delim -1
+                             has-more-delims nil)
+                       (incf pc))
+                      (#\s (cmd-s cmd) (incf pc))
+                      (#\y (cmd-y cmd) (incf pc))
+                      (#\a
+                       (push (cons :line (sed-cmd-arg cmd)) append-queue)
+                       (incf pc))
+                      (#\i
+                       (slab-append-u8 out-slab (sed-cmd-arg cmd))
+                       (slab-append-byte out-slab delim)
+                       (incf pc))
+                      (#\c
+                       (when (or (null (sed-cmd-addr2 cmd))
+                                 (not (eq (svref in-range-vec pc) t)))
+                         (slab-append-u8 out-slab (sed-cmd-arg cmd))
+                         (slab-append-byte out-slab delim))
+                       (setf suppress-autoprint t)
+                       (return-from run-command -1))
+                      (#\r
+                       (let ((bytes (%read-file-bytes-silent (sed-cmd-arg cmd))))
+                         (when (and bytes (plusp (length bytes)))
+                           (push (cons :raw bytes) append-queue)))
+                       (incf pc))
+                      (#\R
+                       (let ((line (%read-next-line-from-stream
+                                    (get-read-stream (sed-cmd-arg cmd))
+                                    delim)))
+                         (when line
+                           (push (cons :raw line) append-queue)))
+                       (incf pc))
+                      (#\w
+                       (write-slice-to-file (sed-cmd-arg cmd)
+                                            pat-start pat-end pat-has-delim)
+                       (incf pc))
+                      (#\W
+                       (let ((nl (find-first-delim)))
+                         (declare (type fixnum nl))
+                         (write-slice-to-file (sed-cmd-arg cmd)
+                                              pat-start
+                                              (if (< nl 0) pat-end nl)
+                                              (if (< nl 0) pat-has-delim t)))
+                       (incf pc))
+                      (#\b
+                       (setf pc (the fixnum (sed-cmd-arg cmd))))
+                      (#\t
+                       (if subst-since-branch
+                           (setf subst-since-branch nil
+                                 pc (the fixnum (sed-cmd-arg cmd)))
+                           (incf pc)))
+                      (#\T
+                       (if (not subst-since-branch)
+                           (setf pc (the fixnum (sed-cmd-arg cmd)))
+                           (progn
+                             (setf subst-since-branch nil)
+                             (incf pc))))
+                      (#\e
+                       (let ((arg (sed-cmd-arg cmd)))
+                         (if arg
+                             (let ((out (%run-shell-command (the ub8-vector arg))))
+                               (when (plusp (length out))
+                                 (slab-append-u8 out-slab out)))
+                             (exec-pattern-space)))
+                       (incf pc))
+                      (#\F
+                       (let ((fbytes (string-bytes filename)))
+                         (slab-append-u8 out-slab fbytes)
+                         (slab-append-byte out-slab delim))
+                       (incf pc)))
+                    (when dbg
+                      (debug-after out-slab (sed-cmd-op cmd)
+                                   pat-buf pat-start pat-end
+                                   hold-buf hold-len))
+                    pc)
+                  (run-cycle ()
+                    ;; Run the commands on the pattern space that was read, or
+                    ;; on the one a cycle left unfinished.
+                    (let ((pc (or resume-pc 0))
+                          (resuming (and resume-pc t)))
                       (declare (type fixnum pc))
-                      (setf resume-pc nil
+                      (setf subst-since-branch resume-flag
+                            suppress-autoprint nil
+                            dbg-quit nil
+                            resume-pc nil
                             resume-flag nil)
                       (when (and dbg (not resuming))
                         (debug-input out-slab filename line-no)
@@ -1633,287 +1921,13 @@ Returns (VALUES EXIT-STATUS LAST-LINE-NO QUIT-P WRITE-ERRNO)."
                                    (setf pc (if (char= (sed-cmd-op cmd) #\{)
                                                 (the fixnum (sed-cmd-arg cmd))
                                                 (1+ pc)))
-                                   (progn
-                                    (ecase (sed-cmd-op cmd)
-                                     ((#\{ #\}) (incf pc))
-                                     (#\d (setf suppress-autoprint t) (return))
-                                     (#\D
-                                      (let ((nl (find-first-delim)))
-                                        (declare (type fixnum nl))
-                                        (cond
-                                          ((< nl 0)
-                                           (setf suppress-autoprint t
-                                                 dbg-quit t)
-                                           (return))
-                                          (t
-                                           (setf pat-start (1+ nl)
-                                                 first-delim (if has-more-delims -2 -1)
-                                                 pc 0)))))
-                                     (#\p
-                                      (%emit-pat-slice out-slab pat-buf pat-start pat-end
-                                                       pat-has-delim delim)
-                                      (incf pc))
-                                     (#\P
-                                      (let ((nl (find-first-delim)))
-                                        (declare (type fixnum nl))
-                                        (%emit-pat-slice out-slab pat-buf pat-start
-                                                         (if (< nl 0) pat-end nl)
-                                                         (if (< nl 0) pat-has-delim t)
-                                                         delim))
-                                      (incf pc))
-                                     (#\l
-                                      (normalize-pat)
-                                      (%emit-l-escaped out-slab pat-buf pat-end
-                                                       (sed-cmd-exit-code cmd) delim)
-                                      (incf pc))
-                                     (#\=
-                                      (%emit-line-number out-slab line-no delim)
-                                      (incf pc))
-                                     (#\q
-                                      (setf exit-code (sed-cmd-exit-code cmd) quit-p t
-                                            dbg-quit t)
-                                      (return))
-                                     (#\Q
-                                      (setf exit-code (sed-cmd-exit-code cmd)
-                                            quit-p t
-                                            dbg-quit t
-                                            suppress-autoprint t)
-                                      (return))
-                                     (#\n
-                                      (when (and (>= pos len) (defer-cycle pc subst-since-branch))
-                                        (setf suppress-autoprint t
-                                              dbg-quit t)
-                                        (return))
-                                      (unless quiet
-                                        (%emit-pat-slice out-slab pat-buf pat-start pat-end
-                                                         pat-has-delim delim))
-                                      (flush-append-queue)
-                                      (unless (read-next-line)
-                                        (setf suppress-autoprint t)
-                                        (return))
-                                      (setf subst-since-branch nil)
-                                      (incf pc))
-                                     (#\N
-                                      (when (and (>= pos len) (defer-cycle pc subst-since-branch))
-                                        (setf suppress-autoprint t
-                                              dbg-quit t)
-                                        (return))
-                                      (when (>= pos len)
-                                        (when dbg
-                                          (debug-emit out-slab
-                                                      (format nil "END-OF-CYCLE:~%"))
-                                          (setf dbg-quit t))
-                                        (unless (or quiet posix)
-                                          (%emit-pat-slice out-slab pat-buf pat-start pat-end
-                                                           pat-has-delim delim))
-                                        (setf suppress-autoprint t)
-                                        (return))
-                                      (let* ((old-delim pat-has-delim)
-                                             (nl (simd-find-u8-sap-forward sap pos len delim))
-                                             (cend (if (< nl 0) len nl))
-                                             (clen (- cend pos))
-                                             (add-len (+ (if old-delim 1 0) clen)))
-                                        (declare (type fixnum nl cend clen add-len))
-                                        (incf line-no)
-                                        (setf subst-since-branch nil)
-                                        (ensure-pat-append add-len)
-                                        (let ((sep-at pat-end))
-                                          (declare (type fixnum sep-at))
-                                          (when old-delim
-                                            (setf (aref pat-buf sep-at) delim)
-                                            (cond
-                                              ((= first-delim -1)
-                                               (setf first-delim sep-at
-                                                     has-more-delims nil))
-                                              ((>= first-delim 0)
-                                               (setf has-more-delims t))))
-                                          (when (plusp clen)
-                                            (sb-kernel:copy-ub8-from-system-area
-                                             sap pos pat-buf (+ sep-at (if old-delim 1 0)) clen))
-                                          (setf pat-end (+ sep-at add-len)
-                                                pat-has-delim (>= nl 0)
-                                                pos (if (< nl 0) len (1+ nl)))))
-                                      (incf pc))
-                                     (#\h
-                                      (let ((n (- pat-end pat-start)))
-                                        (declare (type fixnum n))
-                                        (ensure-hold n)
-                                        (when (plusp n)
-                                          (replace hold-buf pat-buf :start2 pat-start :end2 pat-end))
-                                        (setf hold-len n))
-                                      (incf pc))
-                                     (#\H
-                                      (let* ((n (- pat-end pat-start))
-                                             (new-len (+ hold-len 1 n)))
-                                        (declare (type fixnum n new-len))
-                                        (ensure-hold new-len)
-                                        (setf (aref hold-buf hold-len) delim)
-                                        (when (plusp n)
-                                          (replace hold-buf pat-buf
-                                                   :start1 (1+ hold-len)
-                                                   :start2 pat-start :end2 pat-end))
-                                        (setf hold-len new-len))
-                                      (incf pc))
-                                     (#\g
-                                      (ensure-pat-fresh hold-len)
-                                      (when (plusp hold-len)
-                                        (replace pat-buf hold-buf :end2 hold-len))
-                                      (setf pat-end hold-len
-                                            first-delim -2
-                                            has-more-delims t)
-                                      (incf pc))
-                                     (#\G
-                                      (ensure-pat-append (1+ hold-len))
-                                      (setf (aref pat-buf pat-end) delim)
-                                      (when (plusp hold-len)
-                                        (replace pat-buf hold-buf
-                                                 :start1 (1+ pat-end) :end2 hold-len))
-                                      (incf pat-end (1+ hold-len))
-                                      (setf first-delim -2
-                                            has-more-delims t)
-                                      (incf pc))
-                                     (#\x
-                                      (let* ((n (- pat-end pat-start))
-                                             (tmp (subseq pat-buf pat-start pat-end)))
-                                        (declare (type fixnum n))
-                                        (ensure-pat-fresh hold-len)
-                                        (when (plusp hold-len)
-                                          (replace pat-buf hold-buf :end2 hold-len))
-                                        (setf pat-end hold-len
-                                              first-delim -2
-                                              has-more-delims t)
-                                        (ensure-hold n)
-                                        (when (plusp n)
-                                          (replace hold-buf tmp :end2 n))
-                                        (setf hold-len n))
-                                      (incf pc))
-                                     (#\z
-                                      (setf pat-start 0
-                                            pat-end 0
-                                            first-delim -1
-                                            has-more-delims nil)
-                                      (incf pc))
-                                     (#\s
-                                      (normalize-pat)
-                                      (let ((spec (sed-cmd-arg cmd)))
-                                        (when dbg
-                                          (setf (aref dbg-regs 0) -1))
-                                        (multiple-value-bind (nb nlen matched)
-                                            (%apply-subst-to-buf spec pat-buf pat-end
-                                                                 regs utf8 subst-slab
-                                                                 dbg-regs)
-                                          (when (and dbg (not matched) (sspec-regexp spec)
-                                                     (>= (aref dbg-regs 0) 0))
-                                            (debug-registers
-                                             out-slab dbg-regs
-                                             (re-group-count (sspec-regexp spec))
-                                             pat-buf))
-                                          (when matched
-                                            (when dbg
-                                              (debug-registers
-                                               out-slab dbg-regs
-                                               (if (sspec-regexp spec)
-                                                   (re-group-count (sspec-regexp spec))
-                                                   0)
-                                               pat-buf))
-                                            (setf subst-since-branch t)
-                                            (ensure-pat-fresh nlen)
-                                            (when (plusp nlen)
-                                              (replace pat-buf nb :end2 nlen))
-                                            (setf pat-end nlen
-                                                  first-delim -2
-                                                  has-more-delims t)
-                                            (when (sspec-exec-p spec)
-                                              (exec-pattern-space))
-                                            (when (sspec-print-p spec)
-                                              (%emit-pat-slice out-slab pat-buf 0 pat-end
-                                                               pat-has-delim delim))
-                                            (when (sspec-write-file spec)
-                                              (write-slice-to-file (sspec-write-file spec)
-                                                                   0 pat-end pat-has-delim)))))
-                                      (incf pc))
-                                     (#\y
-                                      (normalize-pat)
-                                      (multiple-value-bind (nb nlen)
-                                          (%apply-y-to-buf (sed-cmd-arg cmd) pat-buf pat-end utf8)
-                                        (unless (eq nb pat-buf)
-                                          (ensure-pat-fresh nlen)
-                                          (when (plusp nlen)
-                                            (replace pat-buf nb :end2 nlen)))
-                                        (setf pat-end nlen
-                                              first-delim -2
-                                              has-more-delims t))
-                                      (incf pc))
-                                     (#\a
-                                      (push (cons :line (sed-cmd-arg cmd)) append-queue)
-                                      (incf pc))
-                                     (#\i
-                                      (slab-append-u8 out-slab (sed-cmd-arg cmd))
-                                      (slab-append-byte out-slab delim)
-                                      (incf pc))
-                                     (#\c
-                                      (when (or (null (sed-cmd-addr2 cmd))
-                                                (not (eq (svref in-range-vec pc) t)))
-                                        (slab-append-u8 out-slab (sed-cmd-arg cmd))
-                                        (slab-append-byte out-slab delim))
-                                      (setf suppress-autoprint t)
-                                      (return))
-                                     (#\r
-                                      (let ((bytes (%read-file-bytes-silent (sed-cmd-arg cmd))))
-                                        (when (and bytes (plusp (length bytes)))
-                                          (push (cons :raw bytes) append-queue)))
-                                      (incf pc))
-                                     (#\R
-                                      (let ((line (%read-next-line-from-stream
-                                                   (get-read-stream (sed-cmd-arg cmd))
-                                                   delim)))
-                                        (when line
-                                          (push (cons :raw line) append-queue)))
-                                      (incf pc))
-                                     (#\w
-                                      (write-slice-to-file (sed-cmd-arg cmd)
-                                                           pat-start pat-end pat-has-delim)
-                                      (incf pc))
-                                     (#\W
-                                      (let ((nl (find-first-delim)))
-                                        (declare (type fixnum nl))
-                                        (write-slice-to-file (sed-cmd-arg cmd)
-                                                             pat-start
-                                                             (if (< nl 0) pat-end nl)
-                                                             (if (< nl 0) pat-has-delim t)))
-                                      (incf pc))
-                                     (#\b
-                                      (setf pc (the fixnum (sed-cmd-arg cmd))))
-                                     (#\t
-                                      (if subst-since-branch
-                                          (setf subst-since-branch nil
-                                                pc (the fixnum (sed-cmd-arg cmd)))
-                                          (incf pc)))
-                                     (#\T
-                                      (if (not subst-since-branch)
-                                          (setf pc (the fixnum (sed-cmd-arg cmd)))
-                                          (progn
-                                            (setf subst-since-branch nil)
-                                            (incf pc))))
-                                     (#\e
-                                      (let ((arg (sed-cmd-arg cmd)))
-                                        (if arg
-                                            (let ((out (%run-shell-command (the ub8-vector arg))))
-                                              (when (plusp (length out))
-                                                (slab-append-u8 out-slab out)))
-                                            (exec-pattern-space)))
-                                      (incf pc))
-                                     (#\F
-                                      (let ((fbytes (string-bytes filename)))
-                                        (slab-append-u8 out-slab fbytes)
-                                        (slab-append-byte out-slab delim))
-                                      (incf pc)))
-                                    (when dbg
-                                      (debug-after out-slab (sed-cmd-op cmd)
-                                                   pat-buf pat-start pat-end
-                                                   hold-buf hold-len))))
-                            (setf resuming nil)
-                            (maybe-flush-slab))
+                                   (let ((next-pc (run-command cmd pc)))
+                                     (declare (type fixnum next-pc))
+                                     (when (< next-pc 0)
+                                       (return))
+                                     (setf pc next-pc)))
+                               (setf resuming nil)
+                               (maybe-flush-slab))
                       (when dbg
                         (when (>= pc ncmds)
                           (debug-arrive out-slab dbg ncmds))
@@ -1924,6 +1938,11 @@ Returns (VALUES EXIT-STATUS LAST-LINE-NO QUIT-P WRITE-ERRNO)."
                                          pat-has-delim delim))
                       (flush-append-queue)
                       (maybe-flush-slab))))
+           (declare (inline cmd-active-fast-p find-first-delim maybe-flush-slab))
+           (when (and state (vm-resume-pc state))
+             (resume-saved-cycle))
+           (loop while (and (not quit-p) (or resume-pc (read-next-line)))
+                 do (run-cycle)))
       (if state
           (progn
             (setf (vm-line-no state) line-no
