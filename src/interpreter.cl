@@ -829,17 +829,16 @@ IN-RANGE-VEC, END-LINE-VEC, WFILES and RFILES."
           has-more-delims t)))
 
 (defun %exchange-pat-and-hold (vm)
+  "Swap the pattern space and the hold space.  Swap the buffers, and copy
+nothing."
   (declare (type sed-vm-state vm)
            (sb-ext:muffle-conditions sb-ext:compiler-note))
   (with-vm (vm)
-    (let* ((n (- pat-end pat-start))
-           (saved-pat (subseq pat-buf pat-start pat-end)))
-      (declare (type fixnum n))
-      (%copy-hold-to-pat vm)
-      (%ensure-hold vm n)
-      (when (plusp n)
-        (replace hold-buf saved-pat :end2 n))
-      (setf hold-len n))))
+    (%normalize-pat vm)
+    (rotatef pat-buf hold-buf)
+    (rotatef pat-end hold-len)
+    (setf first-delim -2
+          has-more-delims t)))
 
 (defun %cmd-s (vm cmd)
   (declare (type sed-vm-state vm)
@@ -868,7 +867,14 @@ IN-RANGE-VEC, END-LINE-VEC, WFILES and RFILES."
                  0)
              pat-buf))
           (setf subst-since-branch t)
-          (%set-pat-from vm nb nlen)
+          ;; NB is the buffer of SUBST-SLAB: it becomes the pattern space,
+          ;; and the old pattern buffer becomes the slab's.
+          (setf (slab-buf subst-slab) pat-buf
+                pat-buf nb
+                pat-start 0
+                pat-end nlen
+                first-delim -2
+                has-more-delims t)
           (when (sspec-exec-p spec)
             (%exec-pattern-space vm))
           (when (sspec-print-p spec)
