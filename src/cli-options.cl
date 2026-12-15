@@ -113,54 +113,6 @@ specified, then the standard input is read.
 Paolo Bonzini, Jim Meyering, and Assaf Gordon"
    stream))
 
-(defun %parse-line-length (value)
-  "Parse VALUE for -l/--line-length, returning a non-negative fixnum.
-Matches GNU sed's atoi(optarg) behavior (non-positive or non-numeric -> 0)."
-  ;; Parsed integer may exceed fixnum before clamping.
-  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
-  (let ((n (parse-integer value :junk-allowed t)))
-    (if (and n (plusp n))
-        (min n most-positive-fixnum)
-        0)))
-
-(defun %apply-option (config key value scripts)
-  "Apply option KEY (with optional VALUE) to CONFIG; return updated SCRIPTS."
-  (case key
-    (#\b
-     (setf (sed-config-binary config) t))
-    (#\n
-     (setf (sed-config-quiet config) t))
-    (:debug
-     (setf (sed-config-debug config) t))
-    (#\e
-     (push (cons :expr value) scripts))
-    (#\f
-     (push (cons :file value) scripts))
-    (:follow-symlinks
-     (setf (sed-config-follow-symlinks config) t))
-    (#\i
-     (setf (sed-config-in-place config) t
-           (sed-config-in-place-suffix config)
-           (when (and value (plusp (length (the string value))))
-             value)
-           ;; GNU sed: -i implies -s.
-           (sed-config-separate config) t))
-    (#\l
-     (setf (sed-config-line-length config) (%parse-line-length value)))
-    (:posix
-     (setf (sed-config-posix config) t))
-    ((#\E #\r)
-     (setf (sed-config-regexp-extended config) t))
-    (#\s
-     (setf (sed-config-separate config) t))
-    (:sandbox
-     (setf (sed-config-sandbox config) t))
-    (#\u
-     (setf (sed-config-unbuffered config) t))
-    (#\z
-     (setf (sed-config-null-data config) t)))
-  scripts)
-
 (defun parse-cli-args (args)
   "Parse ARGS (the command line without argv[0]) into a SED-CONFIG.
 Exits with +EXIT-BAD-USAGE+ on invalid options or missing script."

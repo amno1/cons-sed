@@ -45,14 +45,15 @@ x
 
 ## Use from the REPL
 
-`sed:sed` is the command as a function, like the functions of `shellutils`:
-it takes the script and the files, the keywords are the long options of the
-command, and the result is written to `:stream`, which is `*standard-output*`
-unless you say. It returns the exit status. `sed:sed-string` works on a string
-and returns the string.
+The system `sed/repl` has no command line and does not load what only the
+command needs. `sed:sed` is the command as a function, like the functions of
+`shellutils`. It takes the script and the files, the keywords are the long
+options of the command, and the result is written to `:stream`, which is
+`*standard-output*` unless you say. It returns the exit status.
+`sed:sed-string` works on a string and returns the string.
 
 ```lisp
-(asdf:load-system :sed)
+(asdf:load-system "sed/repl")
 
 ;; Substitute in a file
 (sed:sed "s/l/L/g" "c.txt")

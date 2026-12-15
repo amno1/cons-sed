@@ -39,7 +39,7 @@
   :depends-on ("sb-posix"
                "sb-simd"
                "character-classes"
-               "conslib-common"
+               "conslib-common" "conslib-spawn"
                "conslib-io"
                "conslib-pool"
                "cons-rg")
@@ -51,19 +51,30 @@
                              (src "script")
                              (src "api")))))
 
+(defsystem :sed/repl
+  :description "sed program, as a function; no command line"
+  :author "Arthur Miller <arthur.miller@live.com>"
+  :licence "GPLv3.0"
+  :version "0.1.0"
+  :depends-on (:sed/api "sb-posix" "conslib-common" "conslib-io")
+  :components ((:module "src"
+                :serial t
+                :components ((src "packages")
+                             (src "options")
+                             (src "driver")
+                             (src "repl")))))
+
 (defsystem :sed
   :description "sed program"
   :author "Arthur Miller <arthur.miller@live.com>"
   :licence "GPLv3.0"
   :version "0.1.0"
-  :depends-on (:sed/api "sb-posix" "conslib-common" "conslib-io")
+  :depends-on (:sed/repl "sb-posix" "conslib-common" "conslib-cli"
+               "conslib-io")
   :build-operation program-op
   :build-pathname "bin/sed"
   :entry-point "sed::main"
   :components ((:module "src"
                 :serial t
-                :components ((src "packages")
-                             (src "cli-options")
-                             (src "driver")
-                             (src "repl")
+                :components ((src "cli-options")
                              (src "main")))))
