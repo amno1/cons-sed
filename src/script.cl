@@ -145,43 +145,6 @@ Returns (VALUES STDOUT-UB8-VECTOR EXIT-CODE)."
   (debug nil :type boolean)             ; trace the run, as --debug does
   (need-last-line-p nil :type boolean))
 
-(defstruct (sed-vm-state (:conc-name vm-) (:copier nil))
-  "Persistent execution state carried across non-separate input files or streaming chunks."
-  (line-no 0 :type fixnum)
-  (hold-buf (make-array 256 :element-type '(unsigned-byte 8)) :type ub8-vector)
-  (hold-len 0 :type fixnum)
-  (in-range nil :type (or null simple-vector))
-  (range-end-line nil :type (or null fixnum-vector))
-  (write-files nil)
-  (read-files nil)
-  (exit-code 0 :type fixnum)
-  (quit-p nil :type boolean)
-  ;; A cycle that n or N could not finish, because the file ended and more
-  ;; input follows: the index of that command, the pattern space, the
-  ;; branch flag and the lines queued for the end of the cycle.
-  (resume-pc nil :type (or null fixnum))
-  (resume-pat nil :type (or null ub8-vector))
-  (resume-flag nil)
-  (resume-queue nil))
-
-(defun close-vm-state-files (state)
-  "Flush and close any open r/R/w/W file streams held in STATE."
-  ;; Stream hash-table cleanup.
-  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
-  (when state
-    (when (vm-write-files state)
-      (maphash (lambda (k stream)
-                 (declare (ignore k))
-                 (ignore-errors (force-output stream) (close stream)))
-               (vm-write-files state))
-      (clrhash (vm-write-files state)))
-    (when (vm-read-files state)
-      (maphash (lambda (k stream)
-                 (declare (ignore k))
-                 (when stream (ignore-errors (close stream))))
-               (vm-read-files state))
-      (clrhash (vm-read-files state)))))
-
 ;;; Script text loading & reader
 
 (defun %read-script-file (path &optional (utf8 t))
