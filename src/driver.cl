@@ -397,14 +397,13 @@ files use read(2), larger files use mmap check-only or direct equal-length patch
      workers
      (lambda (tid actual buf-sap)
        (declare (ignore buf-sap))
-       (let ((local-prog (clone-sed-program program))
-             (small-state (when (and (null suffix) fast-spec)
+       (let ((small-state (when (and (null suffix) fast-spec)
                             (cons (make-array +small-in-place-init+
                                               :element-type '(unsigned-byte 8))
                                   (make-regexp-registers (sspec-regexp fast-spec))))))
          (loop for i of-type fixnum from tid below nfiles by actual
                do (setf (aref statuses i)
-                        (%process-in-place-file local-prog (svref vec i)
+                        (%process-in-place-file program (svref vec i)
                                                 suffix follow per-file-threads
                                                 small-state))))))
     (let ((rc 0))
@@ -488,12 +487,11 @@ files 1..N-1 stage into per-file memory/unlinked fds flushed in exact file order
             workers
             (lambda (tid actual buf-sap)
               (declare (ignore buf-sap))
-              (let ((local-prog (clone-sed-program program)))
-                (loop for i of-type fixnum from tid below nfiles by actual
-                      for dest-fd of-type fixnum = (if (zerop i) out-fd (aref stage-fds i))
-                      do (setf (aref statuses i)
-                               (%process-stream-file local-prog (svref vec i) dest-fd
-                                                     per-file-threads :last-file-p t))))))
+              (loop for i of-type fixnum from tid below nfiles by actual
+                    for dest-fd of-type fixnum = (if (zerop i) out-fd (aref stage-fds i))
+                    do (setf (aref statuses i)
+                             (%process-stream-file program (svref vec i) dest-fd
+                                                   per-file-threads :last-file-p t)))))
            (let ((status 0))
              (dotimes (i nfiles status)
                (let ((s (aref statuses i)))

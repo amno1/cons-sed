@@ -151,7 +151,6 @@
    #:sed-program-fast-kind
    #:sed-program-line-delim
    #:sed-program-independent-p
-   #:clone-sed-program
    #:sed-vm-state
    #:make-sed-vm-state
    #:close-vm-state-files

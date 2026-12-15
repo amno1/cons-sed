@@ -182,11 +182,6 @@ Returns (VALUES STDOUT-UB8-VECTOR EXIT-CODE)."
                (vm-read-files state))
       (clrhash (vm-read-files state)))))
 
-(defun clone-sed-program (program)
-  "Return PROGRAM (immutable across worker threads)."
-  (declare (type sed-program program))
-  program)
-
 ;;; Script text loading & reader
 
 (defun %read-script-file (path &optional (utf8 t))
