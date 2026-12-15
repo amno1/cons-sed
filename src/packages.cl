@@ -16,78 +16,21 @@
 
 (in-package #:cl-user)
 
-(defpackage #:sed.cli
-  (:nicknames #:sed)
-  (:use #:cl #:sed.api)
-  (:import-from #:conslib.common
-   #:+s-ifmt+
-   #:+s-iflnk+
-   #:+s-ifreg+
-   #:*package-help-header*
-   #:%close
-   #:%fstat
-   #:with-fd-status
-   #:with-file-status
-   #:define-main
-   #:diag
-   #:diag-errno
-   #:errno
-   #:%open
-   #:quote-name
-   #:%pread
-   #:%read
-   #:readlink-string
-   #:st-mode
-   #:st-size
-   #:strerror
-   #:string-bytes
-   #:usage-failure
-   #:utf8-locale-p
-   #:with-cli-args
-   #:print-version-info
-   #:with-help-and-version
-   #:*program-name*
-   #:*signal-usage-errors*)
-  (:import-from #:conslib.io
-   #:call-with-output-fd
-   #:full-write
-   #:full-writev
-   #:null-sap)
-  (:import-from #:conslib.pool
-   #:ncpus
-   #:run-parallel)
-  (:export
-   ;; Re-exported from sed.api
-   #:+exit-bad-usage+
-   #:+exit-bad-input+
-   #:+exit-fatal+
-   #:sed-config
-   #:make-sed-config
-   #:sed-config-action
-   #:sed-config-quiet
-   #:sed-config-debug
-   #:sed-config-scripts
-   #:sed-config-follow-symlinks
-   #:sed-config-in-place
-   #:sed-config-in-place-suffix
-   #:sed-config-line-length
-   #:sed-config-posix
-   #:sed-config-binary
-   #:sed-config-regexp-extended
-   #:sed-config-separate
-   #:sed-config-sandbox
-   #:sed-config-unbuffered
-   #:sed-config-null-data
-   #:sed-config-files
-   #:compile-script
+;;; The package SED holds what a Lisp program needs, nothing else.
+(defpackage #:sed
+  (:use)
+  (:import-from #:sed.api
    #:sed-string
+   #:sed-script-error
+   #:sed-script-error-message
+   #:sed-script-error-location)
+  (:import-from #:conslib.common #:usage-error)
+  (:export
    #:sed
-
-   ;; CLI
-   #:parse-cli-args
-   #:print-help
-   #:print-version
-   #:run
-   #:main))
+   #:sed-string
+   #:sed-script-error
+   #:sed-script-error-message
+   #:sed-script-error-location
+   #:usage-error))
 
 ;;; packages.cl ends here

@@ -21,7 +21,7 @@
 
 ;;; Code:
 
-(in-package :sed)
+(in-package :sed.driver)
 
 (declaim (optimize (speed 3) (safety 1)))
 
@@ -35,7 +35,7 @@
   (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
   (princ-to-string x))
 
-(defun sed (script files &key binary regexp-extended debug expression file
+(defun sed:sed (script files &key binary regexp-extended debug expression file
                               follow-symlinks in-place line-length null-data
                               quiet posix sandbox separate unbuffered
                               (stream *standard-output*))

@@ -1,5 +1,13 @@
 # sed
 
+## About
+
+A GNU `sed` clone written in Common Lisp and SBCL.
+
+```sh
+make
+```
+
 Everything not listed here is meant to work as in GNU `sed`; anything else that
 differs is a bug. As in all programs here, `--help` ends with this project's bug
 address, `--version` names this port, and messages are in English and quote with
@@ -11,7 +19,23 @@ article](https://en.wikipedia.org/wiki/Sed). For usage see [the manual
 page](https://man7.org/linux/man-pages/man1/sed.1.html) installed on your system
 or the [GNU manual](https://www.gnu.org/software/sed/manual/sed.html).
 
+## Requirements
+
+Currently works only on Linux with SBCL Common Lisp compiler.
+
+For third party libraries you will need:
+
+`conslib`
+`cons-re`
+`character-classes`
+
+## Build
+
+Type `make` in the top-level directory. The build will place it in `bin/sed`.
+
 ## Examples
+
+From the command line, you can just use it line ordinary GNU sed:
 
 ```console
 # Substitute
@@ -43,17 +67,21 @@ y
 x
 ```
 
-## Use from the REPL
+## Use from the REPL and programmatically (as a Lisp function)
 
-The system `sed/repl` has no command line and does not load what only the
-command needs. `sed:sed` is the command as a function, like the functions of
-`shellutils`. It takes the script and the files, the keywords are the long
-options of the command, and the result is written to `:stream`, which is
-`*standard-output*` unless you say. It returns the exit status.
-`sed:sed-string` works on a string and returns the string.
+System `sed` is the library: it leaves out everything needed by only the
+command-line program (argument parsing, help, etc). The package `sed` exports
+`sed`, `sed-string`, and the conditions `sed-script-error` and `usage-error`.
+The command-line program is the system `sed/cli`.
+
+`sed:sed` is the command as a function, like the functions of `shellutils` (from
+consutils). It takes the script and the files, the long options of the command
+are turned into keyword arguments, and the result is written to `:stream`, which
+is by default `*standard-output*`. It returns the exit status.  `sed:sed-string`
+works on a string and returns the string.
 
 ```lisp
-(asdf:load-system "sed/repl")
+(asdf:load-system "sed")
 
 ;; Substitute in a file
 (sed:sed "s/l/L/g" "c.txt")
@@ -107,16 +135,3 @@ as well. The script may be `nil` when they give it. A bad option signals
   `\cX`) match GNU `sed` 4.10, and so do the error messages with where in the
   script they happened. `tests/test-gnu-cli.sh` compares both with
   `/usr/bin/sed`.
-
-## Building
-
-This repository expects `conslib`, `cons-rg` and `character-classes` next to
-it, in the same parent directory. `make` builds `bin/sed`.
-
-## About
-
-A GNU `sed` clone for SBCL.
-
-```sh
-make
-```

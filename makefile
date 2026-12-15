@@ -22,7 +22,7 @@ SBCL_RT_OBJS := $(filter-out $(SBCL_RT_DIR)/shrinkwrap-%.o $(SBCL_RT_DIR)/standa
 SHRINKWRAP_LDFLAGS ?= $(SHRINKWRAP_PIE_FLAG) -Wl,--export-dynamic
 SHRINKWRAP_LIBS ?= $(SBCL_OS_LIBS)
 
-DEPS := sed.asd $(wildcard src/*.cl ../conslib/*.asd ../conslib/src/*.cl ../cons-rg/*.asd ../cons-rg/src/*.cl)
+DEPS := sed.asd $(wildcard src/*.cl ../conslib/*.asd ../conslib/src/*.cl ../cons-re/*.asd ../cons-re/src/*.cl)
 
 # Direct save-lisp-and-die: skips UIOP restore-image wrapper and strips ASDF/UIOP hooks.
 # Compile under COMPILE_LISPFLAGS first so cold builds never hit DYNAMIC_SPACE_SIZE (256M),
@@ -34,7 +34,7 @@ COMPILE_FLAGS := \
               (asdf:initialize-output-translations \
                (list :output-translations (list t (list fasl :implementation)) :ignore-inherited-configuration))))' \
   --eval '(push (uiop:getcwd) asdf:*central-registry*)' \
-  --eval '(asdf:load-system :sed)'
+  --eval '(asdf:load-system :sed/cli)'
 
 SAVE_FLAGS := \
   --eval '(require :asdf)' \
@@ -44,7 +44,7 @@ SAVE_FLAGS := \
                (list :output-translations (list t (list fasl :implementation)) :ignore-inherited-configuration))))' \
   --eval '(push (uiop:getcwd) asdf:*central-registry*)' \
   --eval '(defmethod asdf:perform ((o asdf:compile-op) (c asdf:cl-source-file)) (declare (ignore o c)))' \
-  --eval '(asdf:load-system :sed)' \
+  --eval '(asdf:load-system :sed/cli)' \
   --eval '(progn \
             (flet ((asdf-or-uiop-p (fn) \
                      (let* ((name (typecase fn (symbol fn) (function (sb-kernel:%fun-name fn)))) \
@@ -59,7 +59,7 @@ SAVE_FLAGS := \
             (sb-ext:gc :full t) \
             (let ((exec (string= (sb-ext:posix-getenv "SED_EXEC") "1"))) \
               (sb-ext:save-lisp-and-die (sb-ext:posix-getenv "SED_OUT") \
-                                        :toplevel (function sed::main) \
+                                        :toplevel (function sed.cli::main) \
                                         :executable exec \
                                         :compression nil \
                                         :save-runtime-options t \

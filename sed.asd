@@ -16,14 +16,14 @@
                              (make-pathname
                               :directory '(:relative :up "character-classes"))
                              dir)))
-             (cons-rg (probe-file
+             (cons-re (probe-file
                        (merge-pathnames
-                        (make-pathname :directory '(:relative :up "cons-rg"))
+                        (make-pathname :directory '(:relative :up "cons-re"))
                         dir))))
         (when char-classes
           (pushnew char-classes asdf:*central-registry* :test #'equal))
-        (when cons-rg
-          (pushnew cons-rg asdf:*central-registry* :test #'equal))
+        (when cons-re
+          (pushnew cons-re asdf:*central-registry* :test #'equal))
         (pushnew common asdf:*central-registry* :test #'equal)))))
 
 (in-package :sed.system)
@@ -42,10 +42,10 @@
                "conslib-common" "conslib-spawn"
                "conslib-io"
                "conslib-pool"
-               "cons-rg")
+               "cons-re")
   :components ((:module "src"
                 :serial t
-                :components ((src "packages-api")
+                :components ((src "packages-private")
                              (src "common")
                              (src "subst")
                              (src "script")
@@ -66,16 +66,23 @@
                              (src "repl")))))
 
 (defsystem :sed
+  :description "sed program, as a library; no command line"
+  :author "Arthur Miller <arthur.miller@live.com>"
+  :licence "GPLv3.0"
+  :version "0.1.0"
+  :depends-on (:sed/repl))
+
+(defsystem :sed/cli
   :description "sed program"
   :author "Arthur Miller <arthur.miller@live.com>"
   :licence "GPLv3.0"
   :version "0.1.0"
-  :depends-on (:sed/repl "sb-posix" "conslib-common" "conslib-cli"
-               "conslib-io")
+  :depends-on (:sed "sb-posix" "conslib-common" "conslib-cli" "conslib-io")
   :build-operation program-op
   :build-pathname "bin/sed"
-  :entry-point "sed::main"
+  :entry-point "sed.cli::main"
   :components ((:module "src"
                 :serial t
                 :components ((src "cli-options")
-                             (src "main")))))
+                             (src "main")
+                             (src "packages-cli")))))

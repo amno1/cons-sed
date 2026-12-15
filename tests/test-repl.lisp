@@ -12,7 +12,7 @@
 (let ((*compile-verbose* nil)
       (*load-verbose* nil)
       (*error-output* (make-broadcast-stream)))
-  (asdf:load-system "sed/repl"))
+  (asdf:load-system "sed"))
 
 (defvar *checks* 0)
 (defvar *failed* 0)

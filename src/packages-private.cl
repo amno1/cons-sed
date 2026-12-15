@@ -1,4 +1,4 @@
-;;; packages-api.cl
+;;; packages-private.cl
 ;;; Copyright (C) 2026  Arthur Miller
 
 ;;; This program is free software; you can redistribute it and/or modify
@@ -20,7 +20,7 @@
 (in-package #:cl-user)
 
 (defpackage #:sed.api
-  (:use #:cl #:cons-rg)
+  (:use #:cl #:cons-re)
   (:import-from #:conslib.common
    #:cstr
    #:cstring
@@ -109,20 +109,6 @@
    #:sed-config-null-data
    #:sed-config-files
 
-   ;; Regex engine
-   #:invalid-regexp
-   #:invalid-regexp-message
-   #:compiled-regexp
-   #:compile-regexp
-   #:cached-compile-regexp
-   #:disassemble-regexp
-   #:make-regexp-registers
-   #:match-in-sap
-   #:match-in-ub8
-   #:search-sap
-   #:search-ub8
-   #:simd-replace-u8-sap
-
    ;; Substitution & slab engine
    #:out-slab
    #:make-out-slab
@@ -183,4 +169,52 @@
    #:compile-script
    #:sed-string))
 
-;;; packages-api.cl ends here
+;;;
+
+;;; The package SED.DRIVER is private: the code behind the command
+;;; and the REPL entry point.  Nothing is exported from it.
+
+(defpackage #:sed.driver
+  (:use #:cl #:sed.api)
+  (:import-from #:cons-re
+   #:invalid-regexp
+   #:make-regexp-registers)
+  (:import-from #:conslib.common
+   #:+s-ifmt+
+   #:+s-iflnk+
+   #:+s-ifreg+
+   #:*package-help-header*
+   #:%close
+   #:%fstat
+   #:with-fd-status
+   #:with-file-status
+   #:define-main
+   #:diag
+   #:diag-errno
+   #:errno
+   #:%open
+   #:quote-name
+   #:%pread
+   #:%read
+   #:readlink-string
+   #:st-mode
+   #:st-size
+   #:strerror
+   #:string-bytes
+   #:usage-failure
+   #:utf8-locale-p
+   #:with-cli-args
+   #:print-version-info
+   #:with-help-and-version
+   #:*program-name*
+   #:*signal-usage-errors*)
+  (:import-from #:conslib.io
+   #:call-with-output-fd
+   #:full-write
+   #:full-writev
+   #:null-sap)
+  (:import-from #:conslib.pool
+   #:ncpus
+   #:run-parallel))
+
+;;; packages-private.cl ends here

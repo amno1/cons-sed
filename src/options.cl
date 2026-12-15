@@ -21,7 +21,7 @@
 
 ;;; Code:
 
-(in-package :sed)
+(in-package :sed.driver)
 
 (declaim (optimize (speed 3) (safety 1)))
 
