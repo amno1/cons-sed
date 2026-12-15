@@ -49,6 +49,7 @@
                              (src "common")
                              (src "subst")
                              (src "script")
+                             (src "interpreter")
                              (src "debug")
                              (src "api")))))
 
