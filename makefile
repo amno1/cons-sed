@@ -73,6 +73,7 @@ test: bin/sed
 	$(LISP) --noinform --non-interactive --load tests/test-kernels.lisp
 	$(LISP) --script tests/test-repl.lisp
 	sh tests/test-gnu-cli.sh
+	bash tests/test-gnu-scripts.sh
 
 generic: bin/sed-generic
 
