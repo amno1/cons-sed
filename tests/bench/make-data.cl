@@ -2,12 +2,12 @@
 ;;; Usage: run-sbcl.sh --noinform --no-userinit --non-interactive --load make-data.cl -- DATA-DIR
 
 (require :asdf)
-(load (merge-pathnames "../../../consutils/tests/common/gnu-test.cl" *load-truename*))
+(load (merge-pathnames "../../../conslib/tests/gnu-test.cl" *load-truename*))
 (asdf:load-asd (merge-pathnames "../../sed.asd" *load-truename*))
 (asdf:load-system :sed/api :verbose nil)
 
 (defpackage #:consutils.bench.sed-data
-  (:use #:cl #:consutils.gnu-test))
+  (:use #:cl #:conslib.gnu-test))
 
 (in-package #:consutils.bench.sed-data)
 
