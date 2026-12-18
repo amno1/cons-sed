@@ -1,5 +1,5 @@
 ;;;; tests/bench/3x3.lisp -- 3x3 in-process benchmark comparing scalar,
-;;;; single-thread SIMD, and multi-thread parallel SIMD on :sed/api.
+;;;; single-thread SIMD, and multi-thread parallel SIMD on :cons-sed/api.
 ;;;;
 ;;;; Same protocol as basenc/tests/bench/3x3.lisp:
 ;;;;   - 3 sets x 3 runs; best MB/s per set; median of 3 set bests reported.
@@ -144,7 +144,7 @@
 
 (defun report-lines (set-bests names)
   (list*
-   "sed :sed/api in-process benchmark, 3 sets x 3 runs: median of per-set best (MB/s)"
+   "sed :cons-sed/api in-process benchmark, 3 sets x 3 runs: median of per-set best (MB/s)"
    (format nil "dir:  ~a" *new-dir*)
    (format nil "lisp: ~a" *lisp*)
    ""

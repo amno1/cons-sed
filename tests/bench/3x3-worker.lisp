@@ -1,6 +1,6 @@
 ;;;; sed/tests/bench/3x3-worker.lisp -- in-process worker for 3x3.lisp.
 ;;;;
-;;;; Runs :sed/api substitution, filter, and transliteration cases over an
+;;;; Runs :cons-sed/api substitution, filter, and transliteration cases over an
 ;;;; in-memory pinned buffer and emits:
 ;;;;   case<TAB>MB/s<TAB>checksum
 ;;;;
@@ -29,10 +29,10 @@
            :implementation))
        :ignore-inherited-configuration))))
 
-(asdf:load-asd (merge-pathnames "sed.asd" (pathname *dir*)))
+(asdf:load-asd (merge-pathnames "cons-sed.asd" (pathname *dir*)))
 (handler-bind ((warning #'muffle-warning)
                (sb-ext:compiler-note #'muffle-warning))
-  (asdf:load-system :sed/api :verbose nil))
+  (asdf:load-system :cons-sed/api :verbose nil))
 
 ;; (name op expr extra bytes threads-override)
 (defparameter *cases*

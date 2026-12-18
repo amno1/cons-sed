@@ -3,8 +3,8 @@
 
 (require :asdf)
 (load (merge-pathnames "../../../conslib/tests/gnu-test.cl" *load-truename*))
-(asdf:load-asd (merge-pathnames "../../sed.asd" *load-truename*))
-(asdf:load-system :sed/api :verbose nil)
+(asdf:load-asd (merge-pathnames "../../cons-sed.asd" *load-truename*))
+(asdf:load-system :cons-sed/api :verbose nil)
 
 (defpackage #:consutils.bench.sed-data
   (:use #:cl #:conslib.gnu-test))

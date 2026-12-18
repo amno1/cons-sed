@@ -1,8 +1,9 @@
-# sed
+# cons-sed
 
 ## About
 
-A GNU `sed` clone written in Common Lisp and SBCL.
+A GNU `sed` clone written in Common Lisp and SBCL. The project is called
+`cons-sed`; the program it builds is still `sed`.
 
 Everything not listed here is meant to work as in GNU `sed`; anything else that
 differs is a bug. As in all programs here, `--help` ends with this project's bug
@@ -68,7 +69,7 @@ x
 System `sed` is the library: it leaves out everything needed by only the
 command-line program (argument parsing, help, etc). The package `sed` exports
 `sed`, `sed-string`, and the conditions `sed-script-error` and `usage-error`.
-The command-line program is the system `sed/cli`.
+The command-line program is the system `cons-sed/cli`.
 
 `sed:sed` is the command as a function, like the functions of `shellutils` (from
 consutils). It takes the script and the files, the long options of the command
@@ -77,7 +78,7 @@ is by default `*standard-output*`. It returns the exit status.  `sed:sed-string`
 works on a string and returns the string.
 
 ```lisp
-(asdf:load-system "sed")
+(asdf:load-system "cons-sed")
 (use-package :sed)
 
 ;; Substitute in a file

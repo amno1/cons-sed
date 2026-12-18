@@ -1,14 +1,14 @@
 ;;; tests/test-kernels.lisp -- Comprehensive unit tests for sed SAP SIMD kernels,
-;;; regexp compilation/VM, script interpreter, and parallel fast paths (:sed/api).
+;;; regexp compilation/VM, script interpreter, and parallel fast paths (:cons-sed/api).
 ;;;
 ;;;   ~/repos/sbcl-512/run-sbcl.sh --noinform --non-interactive --load tests/test-kernels.lisp
 
 (require :asdf)
 (require :sb-posix)
 (asdf:load-asd
- (merge-pathnames "../sed.asd"
+ (merge-pathnames "../cons-sed.asd"
                   (or *load-truename* *default-pathname-defaults*)))
-(asdf:load-system :sed/api :verbose nil)
+(asdf:load-system :cons-sed/api :verbose nil)
 
 (in-package :sed.api)
 
