@@ -40,16 +40,15 @@ Returns (VALUES VECTOR NIL) or (VALUES NIL ERRNO)."
         (total 0))
     (declare (type fixnum total))
     (sb-sys:with-pinned-objects (buf)
-      (let ((sap (sb-sys:vector-sap buf)))
-        (loop
-          (let ((n (%read fd sap 65536)))
-            (declare (type fixnum n))
-            (cond ((> n 0)
-                   (push (subseq buf 0 n) chunks)
-                   (incf total n))
-                  ((= n 0) (return))
-                  ((/= (errno) sb-posix:eintr)
-                   (return-from read-all-fd (values nil (errno)))))))))
+      (loop
+        with sap = (sb-sys:vector-sap buf)
+        for n of-type fixnum = (%read fd sap 65536) do
+          (cond ((> n 0)
+                 (push (subseq buf 0 n) chunks)
+                 (incf total n))
+                ((= n 0) (return))
+                ((/= (errno) sb-posix:eintr)
+                 (return-from read-all-fd (values nil (errno)))))))
     (let ((all (make-array total :element-type '(unsigned-byte 8)))
           (pos total))
       (declare (type fixnum pos))
@@ -111,21 +110,20 @@ Returns (VALUES EXIT-STATUS KIND ERRNO)."
                    (replace buf buf :start2 prefix :end2 valid))
                  (setf valid rem))))
       (declare (inline fail flush-slab read-more last-delim process drop-prefix))
-      (loop
-        (let ((n (read-more)))
-          (cond
-            ((> n 0)
-             (incf valid n)
-             (let ((prefix (1+ (last-delim))))
-               (when (plusp prefix)
-                 (process prefix)
-                 (drop-prefix prefix))))
-            ((= n 0)
-             (when (plusp valid)
-               (process valid))
-             (return (values 0 nil nil)))
-            ((/= (errno) sb-posix:eintr)
-             (fail :read (errno)))))))))
+      (loop for n = (read-more) do
+        (cond
+          ((> n 0)
+           (incf valid n)
+           (let ((prefix (1+ (last-delim))))
+             (when (plusp prefix)
+               (process prefix)
+               (drop-prefix prefix))))
+          ((= n 0)
+           (when (plusp valid)
+             (process valid))
+           (return (values 0 nil nil)))
+          ((/= (errno) sb-posix:eintr)
+           (fail :read (errno))))))))
 
 (defun dispatch-program (program sap len out-fd
                         &key (threads (min 8 (ncpus)))
@@ -355,16 +353,17 @@ Returns (VALUES BYTES-READ ERRNO)."
   (let ((done 0))
     (declare (type fixnum done))
     (sb-sys:with-pinned-objects (buf)
-      (let ((sap (sb-sys:vector-sap buf)))
-        (loop while (< done max-bytes)
-              do (let ((n (%pread fd (sb-sys:sap+ sap done)
-                                  (- max-bytes done)
-                                  (+ offset done))))
-                   (declare (type fixnum n))
-                   (cond ((> n 0) (incf done n))
-                         ((= n 0) (return))
-                         ((/= (errno) sb-posix:eintr)
-                          (return-from %pread-all (values done (errno)))))))))
+      (loop
+        with sap = (sb-sys:vector-sap buf)
+        while (< done max-bytes)
+        do (let ((n (%pread fd (sb-sys:sap+ sap done)
+                            (- max-bytes done)
+                            (+ offset done))))
+             (declare (type fixnum n))
+             (cond ((> n 0) (incf done n))
+                   ((= n 0) (return))
+                   ((/= (errno) sb-posix:eintr)
+                    (return-from %pread-all (values done (errno))))))))
     (values done nil)))
 
 (defun %write-tail-pread (fd size delim out-fd)
@@ -388,15 +387,14 @@ when it fits in the trailing 64 KiB window. Returns (VALUES HANDLED-P WRITE-ERRN
                            -1
                            (simd-find-u8-sap-backward sap 0 search-end delim))))
             (declare (type fixnum prev))
-            (cond
-              ((or (>= prev 0) (zerop off))
-               (let ((start (if (< prev 0) 0 (1+ prev))))
-                 (declare (type fixnum start))
-                 (values t (if (> got start)
-                               (full-write out-fd (sb-sys:sap+ sap start) (- got start))
-                               nil))))
-              (t
-               (values nil nil)))))))))
+            (if (or (>= prev 0) (zerop off))
+                (let ((start (if (< prev 0) 0 (1+ prev))))
+                  (declare (type fixnum start))
+                  (values t (if (> got start)
+                                (full-write
+                                 out-fd (sb-sys:sap+ sap start) (- got start))
+                                nil)))
+                (values nil nil))))))))
 
 (defun %write-head-tail-pread (fd size delim out-fd)
   "Execute -n '1p;$p' via bounded pread without mmap when line 1 and the last
@@ -502,37 +500,35 @@ Returns (VALUES EXIT-STATUS KIND ERRNO)."
     (when (zerop take-rem)
       (return-from %process-head-or-quit-fd (values 0 nil nil)))
     (sb-sys:with-pinned-objects (buf)
-      (let ((sap (sb-sys:vector-sap buf)))
-        (loop
-          (let ((n (%read in-fd sap buf-sz)))
-            (declare (type fixnum n))
-            (cond
-              ((> n 0)
-               (let ((cur 0))
-                 (declare (type fixnum cur))
-                 (when (plusp skip-rem)
-                   (multiple-value-bind (off rem)
-                       (simd-find-nth-u8-sap-forward sap 0 n delim skip-rem)
-                     (declare (type fixnum off rem))
-                     (setf cur off
-                           skip-rem rem)))
-                 (when (and (zerop skip-rem) (< cur n) (plusp take-rem))
-                   (multiple-value-bind (off rem)
-                       (simd-find-nth-u8-sap-forward sap cur n delim take-rem)
-                     (declare (type fixnum off rem))
-                     (unless quiet-p
-                       (let ((werr (full-write out-fd (sb-sys:sap+ sap cur) (- off cur))))
-                         (when werr
-                           (return-from %process-head-or-quit-fd
-                             (values +exit-fatal+ :write werr)))))
-                     (setf take-rem rem)
-                     (when (zerop take-rem)
-                       (return-from %process-head-or-quit-fd (values 0 nil nil)))))))
-              ((= n 0)
-               (return-from %process-head-or-quit-fd (values 0 nil nil)))
-              ((/= (errno) sb-posix:eintr)
-               (return-from %process-head-or-quit-fd
-                 (values +exit-fatal+ :read (errno)))))))))))
+      (loop with sap = (sb-sys:vector-sap buf)
+            for n of-type fixnum = (%read in-fd sap buf-sz) do
+        (cond
+          ((> n 0)
+           (let ((cur 0))
+             (declare (type fixnum cur))
+             (when (plusp skip-rem)
+               (multiple-value-bind (off rem)
+                   (simd-find-nth-u8-sap-forward sap 0 n delim skip-rem)
+                 (declare (type fixnum off rem))
+                 (setf cur off
+                       skip-rem rem)))
+             (when (and (zerop skip-rem) (< cur n) (plusp take-rem))
+               (multiple-value-bind (off rem)
+                   (simd-find-nth-u8-sap-forward sap cur n delim take-rem)
+                 (declare (type fixnum off rem))
+                 (unless quiet-p
+                   (let ((werr (full-write out-fd (sb-sys:sap+ sap cur) (- off cur))))
+                     (when werr
+                       (return-from %process-head-or-quit-fd
+                         (values +exit-fatal+ :write werr)))))
+                 (setf take-rem rem)
+                 (when (zerop take-rem)
+                   (return-from %process-head-or-quit-fd (values 0 nil nil)))))))
+          ((= n 0)
+           (return-from %process-head-or-quit-fd (values 0 nil nil)))
+          ((/= (errno) sb-posix:eintr)
+           (return-from %process-head-or-quit-fd
+             (values +exit-fatal+ :read (errno)))))))))
 
 (defun %pread-sap-all (fd sap count offset)
   "Read up to COUNT bytes from FD at OFFSET into SAP, retrying on EINTR.
@@ -852,11 +848,11 @@ when no pool workers are free."
                    (let ((iov-sap (sb-alien:alien-sap iov)))
                      (unwind-protect
                           (let* ((wlen0 (min wave-bytes size))
-                                 (cur-starts (make-array k :element-type 'fixnum :initial-element 0))
-                                 (cur-ends (make-array k :element-type 'fixnum :initial-element 0))
-                                 (cur-counts (make-array k :element-type 'fixnum :initial-element 0))
+                                 (cur-starts  (make-array k :element-type 'fixnum :initial-element 0))
+                                 (cur-ends    (make-array k :element-type 'fixnum :initial-element 0))
+                                 (cur-counts  (make-array k :element-type 'fixnum :initial-element 0))
                                  (next-starts (make-array k :element-type 'fixnum :initial-element 0))
-                                 (next-ends (make-array k :element-type 'fixnum :initial-element 0))
+                                 (next-ends   (make-array k :element-type 'fixnum :initial-element 0))
                                  (next-counts (make-array k :element-type 'fixnum :initial-element 0))
                                  (wchunks (%dispatch-pread-count-wave
                                            lease in-fd sap0 0 wlen0 delim k
