@@ -4,10 +4,6 @@
 
 A GNU `sed` clone written in Common Lisp and SBCL.
 
-```sh
-make
-```
-
 Everything not listed here is meant to work as in GNU `sed`; anything else that
 differs is a bug. As in all programs here, `--help` ends with this project's bug
 address, `--version` names this port, and messages are in English and quote with
@@ -82,39 +78,39 @@ works on a string and returns the string.
 
 ```lisp
 (asdf:load-system "sed")
+(use-package :sed)
 
 ;; Substitute in a file
-(sed:sed "s/l/L/g" "c.txt")
-;; prints: heLLo
-;; prints: worLd
+(sed "s/l/L/g" "c.txt")
+;; prints: HeLLo, worLd!
 ;; => 0
 
-;; Print one line
-(sed:sed "2p" "c.txt" :quiet t)
-;; prints: world
+;; Print only the lines that changed
+(sed "s/world/Lisp/p" "c.txt" :quiet t)
+;; prints: Hello, Lisp!
 ;; => 0
 
 ;; Several scripts, as several -e
-(sed:sed nil "c.txt" :expression '("s/o/0/" "2d"))
-;; prints: hell0
+(sed nil "c.txt" :expression '("s/o/0/" "s/,//"))
+;; prints: Hell0 world!
 ;; => 0
 
 ;; Extended regexps and groups
-(sed:sed "s/(l+)/<\\1>/" "c.txt" :regexp-extended t)
-;; prints: he<ll>o
+(sed "s/(l+)/<\\1>/" "c.txt" :regexp-extended t)
+;; prints: He<ll>o, world!
 ;; => 0
 
 ;; The result in a string
 (with-output-to-string (s)
-  (sed:sed "1d" "c.txt" :stream s))
-;; => "world\n"
+  (sed "s/Hello/Bye/" "c.txt" :stream s))
+;; => "Bye, world!\n"
 
 ;; Edit a file in place, with a backup
-(sed:sed "s/o/0/" "c.txt" :in-place ".bak")
+(sed "s/o/0/" "c.txt" :in-place ".bak")
 ;; => 0
 
 ;; A string in, a string out
-(sed:sed-string "s/l/L/g" (format nil "hello~%"))
+(sed-string "s/l/L/g" (format nil "hello~%"))
 ;; => "heLLo\n"
 ```
 
