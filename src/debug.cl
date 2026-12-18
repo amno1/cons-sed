@@ -16,16 +16,17 @@
 ;;; Commentary:
 
 ;; The text GNU sed prints with --debug: the canonical program first, then
-;; for each cycle the input line, the pattern space, each command visited and
-;; the buffers it changed.  The cycle VM in script.cl calls these when its
+;; the input line for each cycle, the pattern space, each command visited and
+;; the changed buffers. The cycle VM in script.cl calls these when its
 ;; DEBUG argument is not NIL.
 
 ;;; Code:
 
 (in-package :sed.api)
 
-(declaim (optimize (speed 1) (safety 1)))
+(declaim (optimize (speed 3) (safety 1)))
 
+(declaim (inline debug-bytes-string))
 (defun debug-bytes-string (bytes)
   "BYTES, a UB8-VECTOR, as a string."
   (sb-ext:octets-to-string bytes :external-format :utf-8))
@@ -199,6 +200,7 @@ end, and the names of the labels that stand, before each command."
     (make-debug-state :program program :depths depths
                       :closers closers :labels labels)))
 
+(declaim (inline debug-emit))
 (defun debug-emit (slab string)
   "Append STRING to SLAB as UTF-8."
   (slab-append-u8 slab (sb-ext:string-to-octets string :external-format :utf-8)))
@@ -215,27 +217,30 @@ end, and the names of the labels that stand, before each command."
             do (case b
                  (10 (put "\\n"))
                  (92 (put "\\\\"))
-                 (9 (put "\\t"))
+                 (9  (put "\\t"))
                  (12 (put "\\f"))
                  (11 (put "\\v"))
-                 (7 (put "\\a"))
+                 (7  (put "\\a"))
                  (13 (put "\\r"))
-                 (8 (put "\\b"))
-                 (t (if (< b 32)
+                 (8  (put "\\b"))
+                 (t  (if (< b 32)
                         (put (format nil "\\o~3,'0o" b))
                         (vector-push-extend b out))))))
     (sb-ext:octets-to-string (coerce out 'ub8-vector) :external-format :utf-8)))
 
+(declaim (inline debug-buffer))
 (defun debug-buffer (slab label buf start end)
   "Print the buffer BUF[START,END) after LABEL."
   (debug-emit slab (format nil "~a~a~%" label (debug-escaped buf start end))))
 
+(declaim (inline debug-input))
 (defun debug-input (slab filename line-no)
   "Print which input line starts the cycle."
   (debug-emit slab (format nil "INPUT:   '~a' line ~d~%"
                            (if (string= filename "-") "STDIN" filename)
                            line-no)))
 
+(declaim (inline debug-indent))
 (defun debug-indent (state)
   "The indentation GNU sed shows before the next command traced."
   (make-string (* 2 (dbg-depth state)) :initial-element #\Space))
