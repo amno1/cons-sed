@@ -39,7 +39,8 @@
   :depends-on ("sb-posix"
                "sb-simd"
                "character-classes"
-               "conslib-common" "conslib-spawn"
+               "conslib-common"
+               "conslib-spawn"
                "conslib-io"
                "conslib-pool"
                "cons-re")
