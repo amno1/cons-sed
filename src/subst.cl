@@ -449,7 +449,7 @@ containing LINE-DELIM, return its UB8-VECTOR literal, else NIL."
 ;;; Direct ASCII [charset]+ edge-transition substitution engine
 
 (defun sed-subst-charset-run-chunk (spec cr in-sap chunk-start chunk-end slab registers)
-  "Direct SIMD [charset]+ substitution bypassing match-in-sap."
+  "Direct SIMD [charset]+ substitution bypassing match-sap."
   (declare (type subst-spec spec)
            (type charset-run cr)
            (type sb-sys:system-area-pointer in-sap)
@@ -911,7 +911,7 @@ Returns >= 0 on match, -1 on miss, or -(p + 3) <= -3 on JIT fail-skip."
              (declare (type fixnum r))
              (cond
                ((= r -2)
-                (match-in-sap regexp sap cand
+                (match-sap regexp sap cand
                               line-start line-content-end
                               line-content-end registers))
                ((>= r 0)
@@ -927,7 +927,7 @@ Returns >= 0 on match, -1 on miss, or -(p + 3) <= -3 on JIT fail-skip."
        (declare (type fixnum r))
        (cond
          ((= r -2)
-          (match-in-sap regexp sap cand
+          (match-sap regexp sap cand
                         line-start line-content-end
                         line-content-end registers))
          ((>= r 0)
@@ -936,11 +936,11 @@ Returns >= 0 on match, -1 on miss, or -(p + 3) <= -3 on JIT fail-skip."
           r)
          (t r))))
     (t
-     (match-in-sap regexp sap cand
+     (match-sap regexp sap cand
                    line-start line-content-end
                    line-content-end registers)))
   #-x86-64
-  (match-in-sap regexp sap cand
+  (match-sap regexp sap cand
                 line-start line-content-end
                 line-content-end registers))
 
@@ -3536,7 +3536,7 @@ Returns (VALUES MATCHED-P LINE-START LINE-CONTENT-END LINE-END)."
                      (hit (cond
                             (lit t)
                             ((and (<= cand lce)
-                                  (>= (match-in-sap re sap cand ls lce lce regs) 0))
+                                  (>= (match-sap re sap cand ls lce lce regs) 0))
                              t)
                             (bol-p nil)
                             ((< cand lce)
