@@ -621,11 +621,11 @@ POSIX sub-brackets `[:...:]', `[....]', `[=...=]'.  When KEEP-ESCAPES is NIL
 
 (defun sr-read-label-arg (sr)
   (sr-skip-hspaces sr)
-  (let ((start (sr-pos sr)))
-    (loop for ch = (sr-peek sr)
-          while (and ch (not (member ch '(#\Space #\Tab #\Newline #\; #\} #\#))))
-          do (incf (sr-pos sr)))
-    (subseq (sr-text sr) start (sr-pos sr))))
+  (loop with start = (sr-pos sr)
+        for ch = (sr-peek sr)
+        while (and ch (not (member ch '(#\Space #\Tab #\Newline #\; #\} #\#))))
+        do (incf (sr-pos sr))
+        finally (return (subseq (sr-text sr) start (sr-pos sr)))))
 
 (defun %analyze-fast-program (cmds quiet-p utf8)
   "Classify CMDS into (VALUES FAST-SUBST FAST-KIND FAST-DATA)."

@@ -68,20 +68,20 @@
   "Create a unique sibling temp file for TARGET; returns (VALUES PATH FD ERRNO)."
   ;; Temp path formatting & syscalls.
   (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
-  (let ((pid (sb-posix:getpid)))
-    (loop for attempt of-type fixnum from 0 below 100
-          for candidate = (format nil "~a.sed~d.~d" target pid attempt)
-          do (handler-case
-                 (let ((fd (sb-posix:open candidate
-                                          (logior sb-posix:o-wronly
-                                                  sb-posix:o-creat
-                                                  sb-posix:o-excl)
-                                          #o600)))
-                   (return-from %make-temp-path (values candidate fd nil)))
-               (sb-posix:syscall-error (e)
-                 (let ((errno (sb-posix:syscall-errno e)))
-                   (unless (= errno sb-posix:eexist)
-                     (return-from %make-temp-path (values nil -1 errno))))))))
+  (loop with pid = (sb-posix:getpid)
+        for attempt of-type fixnum from 0 below 100
+        for candidate = (format nil "~a.sed~d.~d" target pid attempt)
+        do (handler-case
+               (let ((fd (sb-posix:open candidate
+                                        (logior sb-posix:o-wronly
+                                                sb-posix:o-creat
+                                                sb-posix:o-excl)
+                                        #o600)))
+                 (return-from %make-temp-path (values candidate fd nil)))
+             (sb-posix:syscall-error (e)
+               (let ((errno (sb-posix:syscall-errno e)))
+                 (unless (= errno sb-posix:eexist)
+                   (return-from %make-temp-path (values nil -1 errno)))))))
   (values nil -1 sb-posix:eexist))
 
 (defconstant +o-nofollow+ #+linux sb-posix:o-nofollow #-linux 0)
@@ -103,17 +103,16 @@ Returns T on full read, NIL on short read or error."
            (type (simple-array (unsigned-byte 8) (*)) buf)
            (optimize (speed 3) (safety 0)))
   (sb-sys:with-pinned-objects (buf)
-    (let ((sap (sb-sys:vector-sap buf))
-          (done 0))
-      (declare (type fixnum done))
-      (loop while (< done size)
-            do (let ((n (%read fd (sb-sys:sap+ sap done) (- size done))))
-                 (declare (type fixnum n))
-                 (cond ((> n 0) (incf done n))
-                       ((= n 0) (return-from %read-exact-fd nil))
-                       ((/= (errno) sb-posix:eintr)
-                        (return-from %read-exact-fd nil)))))
-      t)))
+    (loop with sap = (sb-sys:vector-sap buf)
+          with done of-type fixnum = 0
+          while (< done size)
+          do (let ((n (%read fd (sb-sys:sap+ sap done) (- size done))))
+               (declare (type fixnum n))
+               (cond ((> n 0) (incf done n))
+                     ((= n 0) (return-from %read-exact-fd nil))
+                     ((/= (errno) sb-posix:eintr)
+                      (return-from %read-exact-fd nil))))
+          finally (return t))))
 
 (defun %try-fast-in-place-small-fd (spec target fd size patch-p small-state)
   "Read SIZE bytes from already-open FD into a reusable buffer, check for
@@ -426,19 +425,19 @@ files use read(2), larger files use mmap check-only or direct equal-length patch
     (declare (type fixnum fd))
     (when (>= fd 0)
       (return-from %open-staging-fd fd)))
-  (let ((pid (sb-posix:getpid)))
-    (loop for attempt of-type fixnum from 0 below 100
-          for path = (format nil "/tmp/.sed-stage-~d-~d" pid attempt)
-          do (handler-case
-                 (let ((fd (sb-posix:open path
-                                          (logior sb-posix:o-rdwr
-                                                  sb-posix:o-creat
-                                                  sb-posix:o-excl)
-                                          #o600)))
-                   (ignore-errors (sb-posix:unlink path))
-                   (return-from %open-staging-fd fd))
-               (sb-posix:syscall-error () nil)))
-    -1))
+  (loop with pid = (sb-posix:getpid)
+        for attempt of-type fixnum from 0 below 100
+        for path = (format nil "/tmp/.sed-stage-~d-~d" pid attempt)
+        do (handler-case
+               (let ((fd (sb-posix:open path
+                                        (logior sb-posix:o-rdwr
+                                                sb-posix:o-creat
+                                                sb-posix:o-excl)
+                                        #o600)))
+                 (ignore-errors (sb-posix:unlink path))
+                 (return-from %open-staging-fd fd))
+             (sb-posix:syscall-error () nil))
+        finally (return -1)))
 
 (defun %copy-staging-fd (src-fd out-fd)
   "Copy all written bytes from staged SRC-FD (via pread from offset 0) to OUT-FD.
