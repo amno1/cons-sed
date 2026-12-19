@@ -18,17 +18,26 @@ or the [GNU manual](https://www.gnu.org/software/sed/manual/sed.html).
 
 ## Requirements
 
-Currently works only on Linux with SBCL Common Lisp compiler.
+Linux on x86-64 and SBCL. The AVX-512 code is used only with the sbcl-512 fork
+of SBCL; with stock SBCL the program uses AVX2, or plain code without it.
 
-For third party libraries you will need:
-
-`conslib`
-`cons-re`
-`character-classes`
+For third party libraries you will need `conslib`, `cons-re` and
+`character-classes`, cloned next to this directory, in the same parent. The
+build finds them there.
 
 ## Build
 
-Type `make` in the top-level directory. The build will place it in `bin/sed`.
+Type `make` in the top-level directory. The build will place the program in
+`bin/sed`, one file of about 70 MB that holds the SBCL runtime and needs
+nothing else installed.
+
+`make` uses `~/repos/sbcl-512/run-sbcl.sh` when it is there, and `sbcl`
+otherwise. `make LISP=/path/to/sbcl` picks another. `make test` runs the
+tests, `make clean` removes what was built.
+
+The build needs a larger heap than the program does, and sets it itself
+(`COMPILE_DYNAMIC_SPACE_SIZE`, 2 GiB). The program is saved with a heap of
+`DYNAMIC_SPACE_SIZE`, 256 MiB.
 
 ## Examples
 
