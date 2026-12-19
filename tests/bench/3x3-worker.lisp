@@ -20,7 +20,7 @@
                     (merge-pathnames "../../" (directory-namestring *load-truename*))))))
 (defvar *rounds* (parse-integer (or (sb-ext:posix-getenv "ROUNDS") "5")))
 
-(let ((no-simd (sb-ext:posix-getenv "SED_NO_SIMD")))
+(let ((no-simd (sb-ext:posix-getenv "CONS_RE_NO_SIMD")))
   (when (and no-simd (plusp (length no-simd)))
     (asdf:initialize-output-translations
      `(:output-translations

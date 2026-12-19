@@ -56,10 +56,10 @@
          (overrides (append (list (cons "IMPL" (format nil "~(~a~)" impl))
                                   (cons "DIR" (or dir "")))
                             (when (eq impl :scalar)
-                              (list (cons "SED_NO_SIMD" "1")))))
+                              (list (cons "CONS_RE_NO_SIMD" "1")))))
          (env (if (eq impl :scalar)
                   (clean-env overrides)
-                  (clean-env (cons (cons "SED_NO_SIMD" "") overrides))))
+                  (clean-env (cons (cons "CONS_RE_NO_SIMD" "") overrides))))
          (errors (make-string-output-stream))
          (output (with-output-to-string (out)
                    (sb-ext:run-program program args :output out :error errors

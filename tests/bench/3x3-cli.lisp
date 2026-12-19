@@ -1,5 +1,5 @@
 ;;;; sed/tests/bench/3x3-cli.lisp -- 3x3 CLI benchmark comparing GNU sed,
-;;;; compiled generic scalar sed (SED_NO_SIMD=1), and AVX-512 sed.
+;;;; compiled generic scalar sed (CONS_RE_NO_SIMD=1), and AVX-512 sed.
 ;;;;
 ;;;; Protocol:
 ;;;;   - 3 sets x 3 runs; keep best MB/s per set; report median of 3 set bests.
@@ -8,7 +8,7 @@
 ;;;;
 ;;;; Environment:
 ;;;;   SED_BIN      path to bin/sed (default: ../../bin/sed)
-;;;;   GENERIC_BIN  path to SED_NO_SIMD=1 bin/sed-generic (default: ../../bin/sed-generic)
+;;;;   GENERIC_BIN  path to CONS_RE_NO_SIMD=1 bin/sed-generic (default: ../../bin/sed-generic)
 ;;;;   GNU_SED      path to GNU sed (default: /usr/bin/sed)
 ;;;;   LC_ALL       locale (default: C)
 ;;;;   ROUNDS       timed invocations per worker pass (default: 3)
@@ -169,7 +169,7 @@
   (list*
    "sed CLI throughput, 3 sets x 3 runs: median of per-set best (MB/s = 10^6 bytes/s)"
    (format nil "gnu:     ~a (~a)" *gnu-sed* (gnu-version-line))
-   (format nil "generic: ~a (compiled with SED_NO_SIMD=1)" *generic-bin*)
+   (format nil "generic: ~a (compiled with CONS_RE_NO_SIMD=1)" *generic-bin*)
    (format nil "avx512:  ~a" *sed-bin*)
    (format nil "locale:  LC_ALL=~a" *locale*)
    ""

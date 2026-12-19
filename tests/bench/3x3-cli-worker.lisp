@@ -6,7 +6,7 @@
 ;;;; Environment:
 ;;;;   IMPL        gnu | generic | avx512
 ;;;;   SED_BIN     path to AVX-512 bin/sed
-;;;;   GENERIC_BIN path to SED_NO_SIMD=1 bin/sed-generic
+;;;;   GENERIC_BIN path to CONS_RE_NO_SIMD=1 bin/sed-generic
 ;;;;   GNU_SED     path to GNU sed (default: /usr/bin/sed)
 ;;;;   LC_ALL      locale (default: C)
 ;;;;   ROUNDS      timed invocations per case per worker pass (default: 3)

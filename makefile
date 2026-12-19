@@ -70,7 +70,7 @@ SAVE_FLAGS := \
 all: bin/sed
 
 test: bin/sed
-	$(LISP) --noinform --non-interactive --load tests/test-kernels.lisp
+	$(LISP) --dynamic-space-size $(COMPILE_DYNAMIC_SPACE_SIZE) --noinform --non-interactive --load tests/test-kernels.lisp
 	$(LISP) --script tests/test-repl.lisp
 	sh tests/test-gnu-cli.sh
 	bash tests/test-gnu-scripts.sh
@@ -88,8 +88,8 @@ bin/sed: $(DEPS)
 bin/sed-generic: $(DEPS)
 	@mkdir -p bin /tmp/sed-generic-fasl
 	rm -f $@
-	SED_NO_SIMD=1 SED_FASL_DIR=/tmp/sed-generic-fasl/ $(LISP) $(COMPILE_LISPFLAGS) $(COMPILE_FLAGS)
-	SED_NO_SIMD=1 SED_FASL_DIR=/tmp/sed-generic-fasl/ SED_OUT=$@ SED_EXEC=1 \
+	CONS_RE_NO_SIMD=1 SED_FASL_DIR=/tmp/sed-generic-fasl/ $(LISP) $(COMPILE_LISPFLAGS) $(COMPILE_FLAGS)
+	CONS_RE_NO_SIMD=1 SED_FASL_DIR=/tmp/sed-generic-fasl/ SED_OUT=$@ SED_EXEC=1 \
 		$(LISP) $(LISPFLAGS) $(SAVE_FLAGS)
 
 bin/sed.core: $(DEPS)
