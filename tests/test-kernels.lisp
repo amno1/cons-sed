@@ -354,7 +354,7 @@
                                             (sb-sys:vector-sap regs)))))
         ;; p=6 ('!'), so -(p + 3) = -9
         (check (= r -9) "jit-fail-skip-code")
-        (check (= -1 (match-ub8 rxfs buf 0 0 7 7 regs))
+        (check (null (match-ub8 rxfs buf 0 0 7 7 regs))
                "match-sap-normalizes-fail-skip"))))
   ;; UTF-8 . and .* in JIT
   (check (string= "X X X"
