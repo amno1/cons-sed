@@ -111,7 +111,8 @@ specified, then the standard input is read.
    "sed"
    "Jay Fenlason, Tom Lord, Ken Pizzini,
 Paolo Bonzini, Jim Meyering, and Assaf Gordon"
-   stream))
+   stream
+   "cons-sed"))
 
 (defun parse-cli-args (args)
   "Parse ARGS (the command line without argv[0]) into a SED-CONFIG.
