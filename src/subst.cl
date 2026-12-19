@@ -1509,7 +1509,7 @@ Performs zero slab allocation."
                 (type (or null sb-sys:system-area-pointer) jit-sap jit-pf-sap)
                 (ignorable jit-sap jit-pf-sap jit-pf-skip))
        (sb-sys:with-pinned-objects (registers)
-         (loop with regs-sap of-type ignorable = (sb-sys:vector-sap registers)
+         (loop with regs-sap = (sb-sys:vector-sap registers)
                while (< pos chunk-limit)
                for cand of-type fixnum = (prefilter-candidate-sap
                                           regexp in-sap pos chunk-end
