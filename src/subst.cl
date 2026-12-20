@@ -2812,94 +2812,133 @@ is left."
          (return))
        ,@body)))
 
+(defstruct (writev-queue (:conc-name wq-) (:copier nil)
+                         (:constructor make-writev-queue
+                             (sap out-fd iov-sap release-mmap-p)))
+  "Pieces of the memory at SAP that wait to be written to OUT-FD with one
+writev(2), in the iovec array at IOV-SAP: how many there are, how many bytes,
+and how much of the memory is released if RELEASE-MMAP-P."
+  (sap nil :type sb-sys:system-area-pointer)
+  (out-fd 0 :type fixnum)
+  (iov-sap nil :type sb-sys:system-area-pointer)
+  (release-mmap-p nil)
+  (iov-cnt 0 :type fixnum)
+  (queued 0 :type fixnum)
+  (released-to 0 :type fixnum))
+
+(declaim (inline make-writev-queue %wq-flush %wq-push %wq-copy-span))
+(defun %wq-flush (wq done-pos)
+  "Write what the writev queue WQ holds.  DONE-POS is how far the memory has
+been queued.  Return a write errno, or NIL."
+  (declare (type writev-queue wq)
+           (type fixnum done-pos))
+  (when (plusp (wq-iov-cnt wq))
+    (let ((werr (full-writev (wq-out-fd wq) (wq-iov-sap wq) (wq-iov-cnt wq))))
+      (setf (wq-iov-cnt wq) 0
+            (wq-queued wq) 0)
+      (cond (werr
+             werr)
+            ((wq-release-mmap-p wq)
+             (setf (wq-released-to wq)
+                   (%release-mmap-prefix (wq-sap wq) (wq-released-to wq)
+                                         done-pos))
+             nil)))))
+
+(defun %wq-push (wq ptr nbytes)
+  "Queue the NBYTES bytes at the SAP PTR in the writev queue WQ."
+  (declare (type writev-queue wq)
+           (type sb-sys:system-area-pointer ptr)
+           (type fixnum nbytes))
+  (let ((off (ash (wq-iov-cnt wq) 4))
+        (iov-sap (wq-iov-sap wq)))
+    (declare (type fixnum off))
+    (setf (sb-sys:sap-ref-sap iov-sap off) ptr
+          (sb-sys:sap-ref-64 iov-sap (+ off 8)) nbytes)
+    (incf (wq-iov-cnt wq))
+    (incf (wq-queued wq) nbytes)))
+
+(defun %wq-copy-span (wq from to flush-bytes)
+  "Queue the memory from FROM to TO in the writev queue WQ.  A span of
+FLUSH-BYTES or more is written at once, after what is queued before it.
+Return a write errno, or NIL."
+  (declare (type writev-queue wq)
+           (type fixnum from to flush-bytes))
+  (let ((n (- to from)))
+    (declare (type fixnum n))
+    (cond
+      ((>= n flush-bytes)
+       (or (%wq-flush wq from)
+           (%write-sap-streaming (wq-out-fd wq) (wq-sap wq) from to
+                                 :release-mmap-p (wq-release-mmap-p wq))))
+      ((plusp n)
+       (%wq-push wq (sb-sys:sap+ (wq-sap wq) from) n)
+       nil))))
+
+(declaim (inline %step-writev-loop))
+(defun %step-writev-loop (wq fsap fline-len len delim start step start-line)
+  "Queue the memory of the writev queue WQ, which is LEN bytes long with lines
+ending in DELIM, with the file name at FSAP, FLINE-LEN bytes long, after every
+STEP lines from the line START.  START-LINE is the number of the first line.
+Return a write errno, or NIL."
+  (declare (type writev-queue wq)
+           (type sb-sys:system-area-pointer fsap)
+           (type fixnum fline-len len start step start-line)
+           (type (unsigned-byte 8) delim))
+  (loop with max-iov of-type fixnum = 512
+        with flush-bytes of-type fixnum = (* 4 1024 1024)
+        with sap = (wq-sap wq)
+        with lno of-type fixnum = start-line
+        with target of-type fixnum = (%next-step-line start-line start step)
+        with pos of-type fixnum = 0
+        with cursor of-type fixnum = 0
+        with werr = nil
+        for next-pos of-type fixnum
+          = (%skip-delims-sap sap pos len delim (- target lno))
+        while (>= next-pos 0)
+        do (setf pos next-pos
+                 lno target
+                 ;; The lines up to the target line, then the file name.
+                 werr (%wq-copy-span wq cursor pos flush-bytes))
+           (when werr
+             (return werr))
+           (setf cursor pos)
+           (%wq-push wq fsap fline-len)
+           (when (or (>= (wq-iov-cnt wq) (- max-iov 2))
+                     (>= (wq-queued wq) flush-bytes))
+             (setf werr (%wq-flush wq cursor))
+             (when werr
+               (return werr)))
+           (incf target step)
+        finally
+           ;; The lines after the last target line.
+           (return (or (%wq-copy-span wq cursor len flush-bytes)
+                       (%wq-flush wq len)))))
+
 (defun %sed-step-filename-writev (sap len delim start step start-line out-fd
                                   filename-bytes release-mmap-p)
-  "Zero-copy writev(2) single-pass fast path for non-quiet `start~step F`."
+  "Write the memory at SAP, LEN bytes long with lines ending in DELIM, to
+OUT-FD with writev(2), and the file name FILENAME-BYTES after every STEP lines
+from the line START, for the script `start~step F'.  START-LINE is the number
+of the first line.  The memory is released as it is written if
+RELEASE-MMAP-P.  Return a write errno, or NIL."
   (declare (type sb-sys:system-area-pointer sap)
            (type fixnum len start step start-line out-fd)
            (type (unsigned-byte 8) delim)
            (type ub8-vector filename-bytes)
+           ;; the iovec array on the stack gives a boxed SAP
            (sb-ext:muffle-conditions sb-ext:compiler-note))
   (let* ((flen (length filename-bytes))
-         (fline (make-array (1+ flen) :element-type '(unsigned-byte 8)))
-         (fline-len (1+ flen))
-         (max-iov 512)
-         (flush-bytes (* 4 1024 1024))
-         (lno start-line)
-         (target (%next-step-line lno start step))
-         (pos 0)
-         (cursor 0)
-         (released-to 0))
-    (declare (type fixnum flen fline-len max-iov flush-bytes lno target pos cursor released-to))
+         (fline (make-array (1+ flen) :element-type '(unsigned-byte 8))))
+    (declare (type fixnum flen))
     (replace fline filename-bytes)
     (setf (aref fline flen) delim)
     (sb-sys:with-pinned-objects (fline)
-      (let ((fsap (sb-sys:vector-sap fline)))
-        (sb-alien:with-alien ((iov (array sb-alien:unsigned-char #.(* 512 16))))
-          (let ((iov-sap (sb-alien:alien-sap iov))
-                (iov-cnt 0)
-                (queued 0))
-            (declare (type fixnum iov-cnt queued))
-            (labels ((flush-iov (done-pos)
-                       (declare (type fixnum done-pos))
-                       (when (plusp iov-cnt)
-                         (let ((werr (full-writev out-fd iov-sap iov-cnt)))
-                           (when werr
-                             (return-from %sed-step-filename-writev werr)))
-                         (setf iov-cnt 0
-                               queued 0)
-                         (when release-mmap-p
-                           (setf released-to
-                                 (%release-mmap-prefix sap released-to done-pos)))))
-                     (push-iov (ptr nbytes)
-                       (declare (type sb-sys:system-area-pointer ptr)
-                                (type fixnum nbytes))
-                       (let ((off (ash iov-cnt 4)))
-                         (declare (type fixnum off))
-                         (setf (sb-sys:sap-ref-sap iov-sap off) ptr
-                               (sb-sys:sap-ref-64 iov-sap (+ off 8)) nbytes)
-                         (incf iov-cnt)
-                         (incf queued nbytes)))
-                     (copy-span (from to)
-                       ;; Queue SAP[FROM..TO) for writev.  A span that is big
-                       ;; is written at once, after what is queued before it.
-                       ;; Return a write errno, or NIL.
-                       (declare (type fixnum from to))
-                       (let ((n (- to from)))
-                         (declare (type fixnum n))
-                         (cond
-                           ((>= n flush-bytes)
-                            (flush-iov from)
-                            (%write-sap-streaming out-fd sap from to
-                                                  :release-mmap-p release-mmap-p))
-                           ((plusp n)
-                            (push-iov (sb-sys:sap+ sap from) n)
-                            nil)))))
-              (declare (inline push-iov))
-              (loop
-                (let ((next-pos (%skip-delims-sap sap pos len delim (- target lno))))
-                  (declare (type fixnum next-pos))
-                  (when (< next-pos 0)
-                    (return))
-                  (setf pos next-pos
-                        lno target)
-                  ;; The lines up to the target line, then the file name.
-                  (let ((werr (copy-span cursor pos)))
-                    (when werr
-                      (return-from %sed-step-filename-writev werr)))
-                  (setf cursor pos)
-                  (push-iov fsap fline-len)
-                  (when (or (>= iov-cnt (- max-iov 2))
-                            (>= queued flush-bytes))
-                    (flush-iov cursor))
-                  (incf target step)))
-              ;; The lines after the last target line.
-              (let ((werr (copy-span cursor len)))
-                (when werr
-                  (return-from %sed-step-filename-writev werr)))
-              (flush-iov len)
-              nil)))))))
-
+      (sb-alien:with-alien ((iov (array sb-alien:unsigned-char #.(* 512 16))))
+        (%step-writev-loop
+         (make-writev-queue sap out-fd (sb-alien:alien-sap iov)
+                            release-mmap-p)
+         (sb-sys:vector-sap fline) (1+ flen) len delim start step
+         start-line)))))
 (defconstant +sf-delims+ 0)
 (defconstant +sf-target+ 1)
 (defconstant +sf-iov-cnt+ 2)
