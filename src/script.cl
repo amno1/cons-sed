@@ -699,173 +699,274 @@ QUIET-P is true if the script is run with -n."
         do (incf (sr-pos sr))
         finally (return (subseq (sr-text sr) start (sr-pos sr)))))
 
-(defun %analyze-fast-program (cmds quiet-p utf8)
-  "Classify CMDS into (VALUES FAST-SUBST FAST-KIND FAST-DATA)."
-  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
-  ;; 2-command quiet: `-n '1p;$p'`
-  (when (and quiet-p (= (length cmds) 2))
-    (let* ((c0 (svref cmds 0))
-           (c1 (svref cmds 1))
-           (a0 (sed-cmd-addr1 c0))
-           (a1 (sed-cmd-addr1 c1)))
+(defmacro %with-cmd ((op a1 a2 neg) cmd &body body)
+  "Run BODY with OP, A1, A2 and NEG bound to the command letter, the two
+addresses and the negation of the command CMD."
+  `(let ((,op (sed-cmd-op ,cmd))
+         (,a1 (sed-cmd-addr1 ,cmd))
+         (,a2 (sed-cmd-addr2 ,cmd))
+         (,neg (sed-cmd-negated ,cmd)))
+     (declare (ignorable ,op ,a1 ,a2 ,neg))
+     ,@body))
+
+(declaim (inline %addr-kind-p %not-fast))
+(defun %addr-kind-p (addr kind)
+  "True if ADDR is an address of the kind KIND."
+  (and addr (eq (sed-addr-kind addr) kind)))
+
+(defun %not-fast ()
+  "The values of a program that has no fast kernel, as a list."
+  (list nil nil nil))
+
+(defun %plain-subst-p (spec quiet-p)
+  "True if the substitution SPEC prints what the fast kernels print: the
+first match, no `w' or `e' option, and the `p' option exactly when QUIET-P."
+  (and (= (sspec-nth spec) 1)
+       (null (sspec-write-file spec))
+       (not (sspec-exec-p spec))
+       (if quiet-p (sspec-print-p spec) (not (sspec-print-p spec)))))
+
+(defun %line-range-end (a1 a2)
+  "The last line of the range from the line address A1 to A2, which is a line
+address or NIL."
+  (if a2
+      (max (sed-addr-n1 a1) (sed-addr-n1 a2))
+      (sed-addr-n1 a1)))
+
+(defun %line-range-p (a1 a2)
+  "True if A1 is a line address from 1 on, and A2 is one too or NIL."
+  (and (%addr-kind-p a1 :line)
+       (>= (sed-addr-n1 a1) 1)
+       (or (null a2)
+           (and (%addr-kind-p a2 :line) (>= (sed-addr-n1 a2) 1)))))
+
+(defun %fast-head-tail (c0 c1 quiet-p)
+  "The values of %ANALYZE-FAST-PROGRAM, as a list, for the two commands C0 and
+C1 of `-n '1p;$p''.  NIL if they are not that."
+  (when quiet-p
+    (let ((a0 (sed-cmd-addr1 c0))
+          (a1 (sed-cmd-addr1 c1)))
       (when (and (char= (sed-cmd-op c0) #\p) (char= (sed-cmd-op c1) #\p)
                  (not (sed-cmd-negated c0)) (not (sed-cmd-negated c1))
                  (null (sed-cmd-addr2 c0)) (null (sed-cmd-addr2 c1))
-                 a0 (eq (sed-addr-kind a0) :line) (= (sed-addr-n1 a0) 1)
-                 a1 (eq (sed-addr-kind a1) :last))
-        (return-from %analyze-fast-program (values nil :head-tail t)))))
-  ;; 2-command non-quiet trim: `1d;$d`, `1,Nd;$d`, `$d;1d`, `$d;1,Nd`
-  (when (and (not quiet-p) (= (length cmds) 2))
-    (flet ((head-del-n (cmd)
-             (let ((a1 (sed-cmd-addr1 cmd))
-                   (a2 (sed-cmd-addr2 cmd)))
-               (when (and (char= (sed-cmd-op cmd) #\d)
-                          (not (sed-cmd-negated cmd))
-                          a1 (eq (sed-addr-kind a1) :line) (= (sed-addr-n1 a1) 1)
-                          (or (null a2) (eq (sed-addr-kind a2) :line)))
-                 (if a2 (max 1 (sed-addr-n1 a2)) 1))))
-           (tail-del-p (cmd)
-             (let ((a1 (sed-cmd-addr1 cmd)))
-               (and (char= (sed-cmd-op cmd) #\d)
-                    (not (sed-cmd-negated cmd))
-                    (null (sed-cmd-addr2 cmd))
-                    a1 (eq (sed-addr-kind a1) :last)))))
-      (let* ((c0 (svref cmds 0))
-             (c1 (svref cmds 1))
-             (h0 (head-del-n c0))
-             (h1 (head-del-n c1)))
+                 (%addr-kind-p a0 :line) (= (sed-addr-n1 a0) 1)
+                 (%addr-kind-p a1 :last))
+        (list nil :head-tail t)))))
+
+(defun %head-delete-count (cmd)
+  "The number of lines that CMD, `1d' or `1,Nd', deletes from the start, or
+NIL if it is not one of them."
+  (%with-cmd (op a1 a2 neg) cmd
+    (when (and (char= op #\d) (not neg)
+               (%addr-kind-p a1 :line) (= (sed-addr-n1 a1) 1)
+               (or (null a2) (%addr-kind-p a2 :line)))
+      (if a2 (max 1 (sed-addr-n1 a2)) 1))))
+
+(defun %tail-delete-p (cmd)
+  "True if CMD is `$d'."
+  (%with-cmd (op a1 a2 neg) cmd
+    (and (char= op #\d) (not neg) (null a2) (%addr-kind-p a1 :last))))
+
+(defun %fast-trim-pair (c0 c1 quiet-p)
+  "The values of %ANALYZE-FAST-PROGRAM, as a list, for the two commands C0 and
+C1 that delete lines at the start and at the end, in either order.  NIL if
+they are not that."
+  (unless quiet-p
+    (let ((h0 (%head-delete-count c0))
+          (h1 (%head-delete-count c1)))
+      (cond ((and h0 (%tail-delete-p c1))
+             (list nil :trim-lines (cons h0 t)))
+            ((and h1 (%tail-delete-p c0))
+             (list nil :trim-lines (cons h1 t)))))))
+
+(defun %fast-plain-subst (cmd quiet-p)
+  "The values of %ANALYZE-FAST-PROGRAM, as a list, if CMD is an s command
+without an address.  NIL if it is not."
+  (%with-cmd (op a1 a2 neg) cmd
+    (when (and (char= op #\s) (null a1) (null a2) (not neg))
+      (let* ((spec (the subst-spec (sed-cmd-arg cmd)))
+             (wpath (sspec-write-file spec)))
         (cond
-          ((and h0 (tail-del-p c1))
-           (return-from %analyze-fast-program (values nil :trim-lines (cons h0 t))))
-          ((and h1 (tail-del-p c0))
-           (return-from %analyze-fast-program (values nil :trim-lines (cons h1 t))))))))
-  (unless (= (length cmds) 1)
-    (return-from %analyze-fast-program (values nil nil nil)))
-  (let* ((cmd (aref cmds 0))
-         (op (sed-cmd-op cmd))
-         (a1 (sed-cmd-addr1 cmd))
-         (a2 (sed-cmd-addr2 cmd))
-         (neg (sed-cmd-negated cmd)))
-    (cond
-      ;; Unaddressed s/// -> :subst or :subst-write
-      ((and (char= op #\s) (null a1) (null a2) (not neg))
-       (let ((spec (the subst-spec (sed-cmd-arg cmd)))
-             (wpath (sspec-write-file (the subst-spec (sed-cmd-arg cmd)))))
-         (cond
-           ((and (= (sspec-nth spec) 1)
-                 (null wpath)
-                 (not (sspec-exec-p spec))
-                 (if quiet-p (sspec-print-p spec) (not (sspec-print-p spec))))
-            (values spec :subst spec))
-           ((and (= (sspec-nth spec) 1)
-                 wpath (plusp (length (the string wpath)))
-                 (not (sspec-exec-p spec))
-                 (or quiet-p (not (sspec-print-p spec))))
-            (values nil :subst-write spec))
-           (t
-            (values nil nil nil)))))
-      ;; /RE/w file or /RE/!w file -> :filter-write
-      ((and (char= op #\w) a1 (null a2) (eq (sed-addr-kind a1) :regex)
-            (plusp (length (the string (sed-cmd-arg cmd)))))
-       (values nil :filter-write (list (sed-addr-regexp a1) neg (sed-cmd-arg cmd))))
-      ;; /RE1/,/RE2/s/// -> :regex-range-subst
-      ((and (char= op #\s) a1 a2
-            (eq (sed-addr-kind a1) :regex) (eq (sed-addr-kind a2) :regex))
-       (let ((spec (the subst-spec (sed-cmd-arg cmd))))
-         (if (and (= (sspec-nth spec) 1)
-                  (null (sspec-write-file spec))
-                  (not (sspec-exec-p spec))
-                  (if quiet-p (sspec-print-p spec) (not (sspec-print-p spec))))
-             (values nil :regex-range-subst
-                     (list (sed-addr-regexp a1) (sed-addr-regexp a2) neg spec))
-             (values nil nil nil))))
-      ;; /RE1/,/RE2/d or -n '/RE1/,/RE2/p' -> :regex-range-filter
-      ((and a1 a2 (eq (sed-addr-kind a1) :regex) (eq (sed-addr-kind a2) :regex)
-            (or (and (char= op #\d) (not quiet-p))
-                (and (char= op #\p) quiet-p)))
-       (let ((keep-active (if (char= op #\d) neg (not neg))))
-         (values nil :regex-range-filter
-                 (list (sed-addr-regexp a1) (sed-addr-regexp a2) keep-active))))
-      ;; `$!s///` -> parallel subst on [0..last-line-start) + copy last line
-      ((and (not quiet-p) (char= op #\s) neg a1 (eq (sed-addr-kind a1) :last) (null a2))
-       (let ((spec (the subst-spec (sed-cmd-arg cmd))))
-         (if (and (= (sspec-nth spec) 1)
-                  (not (sspec-print-p spec))
-                  (null (sspec-write-file spec))
-                  (not (sspec-exec-p spec)))
-             (values nil :not-last-subst spec)
-             (values nil nil nil))))
-      ;; N,Ms/// or Ns/// -> :range-subst
-      ((and (char= op #\s) a1 (eq (sed-addr-kind a1) :line)
-            (>= (sed-addr-n1 a1) 1)
-            (or (null a2) (and (eq (sed-addr-kind a2) :line) (>= (sed-addr-n1 a2) 1)))
-            (not neg))
-       (let ((spec (the subst-spec (sed-cmd-arg cmd)))
-             (n1 (sed-addr-n1 a1))
-             (n2 (if a2 (max (sed-addr-n1 a1) (sed-addr-n1 a2)) (sed-addr-n1 a1))))
-         (if (and (= (sspec-nth spec) 1)
-                  (null (sspec-write-file spec))
-                  (not (sspec-exec-p spec))
-                  (if quiet-p (sspec-print-p spec) (not (sspec-print-p spec))))
-             (values nil :range-subst (list :start-line n1 :end-line n2 :spec spec))
-             (values nil nil nil))))
-      ;; /pat/d (quiet-p nil) or -n '/pat/p' (quiet-p t) -> :filter
-      ((and (null a2) a1 (eq (sed-addr-kind a1) :regex)
-            (or (and (char= op #\d) (not quiet-p))
-                (and (char= op #\p) quiet-p)))
-       (let ((keep-matching (if (char= op #\d) neg (not neg))))
-         (values nil :filter (list :regexp (sed-addr-regexp a1)
-                                   :keep-matching-p keep-matching))))
-      ;; Unaddressed byte/ASCII y/// -> :translit
-      ((and (char= op #\y) (null a1) (null a2) (not neg) (not quiet-p))
-       (let ((yspec (the y-spec (sed-cmd-arg cmd))))
-         (if (or (yspec-byte-only-p yspec) (not utf8))
-             (values nil :translit yspec)
-             (values nil nil nil))))
-      ;; -n '1,Np' / -n 'N,Mp' / -n 'Np' -> :head
-      ((and quiet-p (char= op #\p) (not neg) a1
-            (eq (sed-addr-kind a1) :line) (>= (sed-addr-n1 a1) 1)
-            (or (null a2) (and (eq (sed-addr-kind a2) :line) (>= (sed-addr-n1 a2) 1))))
-       (let ((n1 (sed-addr-n1 a1))
-             (n2 (if a2 (max (sed-addr-n1 a1) (sed-addr-n1 a2)) (sed-addr-n1 a1))))
-         (values nil :head (cons n1 n2))))
-      ;; -n '$p' or '$!d' -> :tail
-      ((and a1 (null a2) (eq (sed-addr-kind a1) :last)
-            (or (and quiet-p (char= op #\p) (not neg))
-                (and (not quiet-p) (char= op #\d) neg)))
-       (values nil :tail t))
-      ;; `1d` / `1,Nd` -> :trim-lines
-      ((and (not quiet-p) (char= op #\d) (not neg) a1
-            (eq (sed-addr-kind a1) :line) (= (sed-addr-n1 a1) 1)
-            (or (null a2) (eq (sed-addr-kind a2) :line)))
-       (values nil :trim-lines (cons (if a2 (max 1 (sed-addr-n1 a2)) 1) nil)))
-      ;; `$d` -> :trim-lines
-      ((and (not quiet-p) (char= op #\d) (not neg) a1 (null a2)
-            (eq (sed-addr-kind a1) :last))
-       (values nil :trim-lines (cons 0 t)))
-      ;; `Nq` / `NQ` -> :quit-line
-      ((and (member op '(#\q #\Q)) (not neg) a1 (null a2)
-            (eq (sed-addr-kind a1) :line) (plusp (sed-addr-n1 a1)))
-       (values nil :quit-line
-               (list (if (char= op #\Q) (1- (sed-addr-n1 a1)) (sed-addr-n1 a1))
+          ((%plain-subst-p spec quiet-p)
+           (list spec :subst spec))
+          ((and (= (sspec-nth spec) 1)
+                wpath (plusp (length (the string wpath)))
+                (not (sspec-exec-p spec))
+                (or quiet-p (not (sspec-print-p spec))))
+           (list nil :subst-write spec))
+          (t
+           (%not-fast)))))))
+
+(defun %fast-filter-write (cmd)
+  "The values of %ANALYZE-FAST-PROGRAM, as a list, if CMD is `/RE/w file'.
+NIL if it is not."
+  (%with-cmd (op a1 a2 neg) cmd
+    (when (and (char= op #\w) (%addr-kind-p a1 :regex) (null a2)
+               (plusp (length (the string (sed-cmd-arg cmd)))))
+      (list nil :filter-write
+            (list (sed-addr-regexp a1) neg (sed-cmd-arg cmd))))))
+
+(defun %fast-regex-range-subst (cmd quiet-p)
+  "The values of %ANALYZE-FAST-PROGRAM, as a list, if CMD is `/RE1/,/RE2/s///'.
+NIL if it is not."
+  (%with-cmd (op a1 a2 neg) cmd
+    (when (and (char= op #\s)
+               (%addr-kind-p a1 :regex) (%addr-kind-p a2 :regex))
+      (let ((spec (the subst-spec (sed-cmd-arg cmd))))
+        (if (%plain-subst-p spec quiet-p)
+            (list nil :regex-range-subst
+                  (list (sed-addr-regexp a1) (sed-addr-regexp a2) neg spec))
+            (%not-fast))))))
+
+(defun %fast-regex-range-filter (cmd quiet-p)
+  "The values of %ANALYZE-FAST-PROGRAM, as a list, if CMD is `/RE1/,/RE2/d', or
+`/RE1/,/RE2/p' with -n.  NIL if it is not."
+  (%with-cmd (op a1 a2 neg) cmd
+    (when (and (%addr-kind-p a1 :regex) (%addr-kind-p a2 :regex)
+               (or (and (char= op #\d) (not quiet-p))
+                   (and (char= op #\p) quiet-p)))
+      (list nil :regex-range-filter
+            (list (sed-addr-regexp a1) (sed-addr-regexp a2)
+                  (if (char= op #\d) neg (not neg)))))))
+
+(defun %fast-not-last-subst (cmd quiet-p)
+  "The values of %ANALYZE-FAST-PROGRAM, as a list, if CMD is `$!s///'.  NIL if
+it is not."
+  (%with-cmd (op a1 a2 neg) cmd
+    (when (and (not quiet-p) (char= op #\s) neg (%addr-kind-p a1 :last)
+               (null a2))
+      (let ((spec (the subst-spec (sed-cmd-arg cmd))))
+        (if (and (= (sspec-nth spec) 1)
+                 (not (sspec-print-p spec))
+                 (null (sspec-write-file spec))
+                 (not (sspec-exec-p spec)))
+            (list nil :not-last-subst spec)
+            (%not-fast))))))
+
+(defun %fast-range-subst (cmd quiet-p)
+  "The values of %ANALYZE-FAST-PROGRAM, as a list, if CMD is `Ns///' or
+`N,Ms///'.  NIL if it is not."
+  (%with-cmd (op a1 a2 neg) cmd
+    (when (and (char= op #\s) (%line-range-p a1 a2) (not neg))
+      (let ((spec (the subst-spec (sed-cmd-arg cmd))))
+        (if (%plain-subst-p spec quiet-p)
+            (list nil :range-subst
+                  (list :start-line (sed-addr-n1 a1)
+                        :end-line (%line-range-end a1 a2)
+                        :spec spec))
+            (%not-fast))))))
+
+(defun %fast-filter (cmd quiet-p)
+  "The values of %ANALYZE-FAST-PROGRAM, as a list, if CMD is `/RE/d', or `/RE/p'
+with -n.  NIL if it is not."
+  (%with-cmd (op a1 a2 neg) cmd
+    (when (and (null a2) (%addr-kind-p a1 :regex)
+               (or (and (char= op #\d) (not quiet-p))
+                   (and (char= op #\p) quiet-p)))
+      (list nil :filter
+            (list :regexp (sed-addr-regexp a1)
+                  :keep-matching-p (if (char= op #\d) neg (not neg)))))))
+
+(defun %fast-translit (cmd quiet-p utf8)
+  "The values of %ANALYZE-FAST-PROGRAM, as a list, if CMD is a `y///' without an
+address.  NIL if it is not."
+  (%with-cmd (op a1 a2 neg) cmd
+    (when (and (char= op #\y) (null a1) (null a2) (not neg) (not quiet-p))
+      (let ((yspec (the y-spec (sed-cmd-arg cmd))))
+        (if (or (yspec-byte-only-p yspec) (not utf8))
+            (list nil :translit yspec)
+            (%not-fast))))))
+
+(defun %fast-head (cmd quiet-p)
+  "The values of %ANALYZE-FAST-PROGRAM, as a list, if CMD is `Np' or `N,Mp' with
+-n.  NIL if it is not."
+  (%with-cmd (op a1 a2 neg) cmd
+    (when (and quiet-p (char= op #\p) (not neg) (%line-range-p a1 a2))
+      (list nil :head (cons (sed-addr-n1 a1) (%line-range-end a1 a2))))))
+
+(defun %fast-tail (cmd quiet-p)
+  "The values of %ANALYZE-FAST-PROGRAM, as a list, if CMD is `$p' with -n, or
+`$!d'.  NIL if it is not."
+  (%with-cmd (op a1 a2 neg) cmd
+    (when (and (%addr-kind-p a1 :last) (null a2)
+               (or (and quiet-p (char= op #\p) (not neg))
+                   (and (not quiet-p) (char= op #\d) neg)))
+      (list nil :tail t))))
+
+(defun %fast-trim-lines (cmd quiet-p)
+  "The values of %ANALYZE-FAST-PROGRAM, as a list, if CMD is `1d', `1,Nd' or
+`$d'.  NIL if it is not."
+  (%with-cmd (op a1 a2 neg) cmd
+    (when (and (not quiet-p) (char= op #\d) (not neg))
+      (cond
+        ((and (%addr-kind-p a1 :line) (= (sed-addr-n1 a1) 1)
+              (or (null a2) (%addr-kind-p a2 :line)))
+         (list nil :trim-lines
+               (cons (if a2 (max 1 (sed-addr-n1 a2)) 1) nil)))
+        ((and (%addr-kind-p a1 :last) (null a2))
+         (list nil :trim-lines (cons 0 t)))))))
+
+(defun %fast-quit (cmd)
+  "The values of %ANALYZE-FAST-PROGRAM, as a list, if CMD is `Nq', `NQ', `/RE/q'
+or `/RE/Q'.  NIL if it is not."
+  (%with-cmd (op a1 a2 neg) cmd
+    (when (and (member op '(#\q #\Q)) (not neg) a1 (null a2))
+      (cond
+        ((and (eq (sed-addr-kind a1) :line) (plusp (sed-addr-n1 a1)))
+         (list nil :quit-line
+               (list (if (char= op #\Q)
+                         (1- (sed-addr-n1 a1))
+                         (sed-addr-n1 a1))
                      (char= op #\Q)
                      (sed-cmd-exit-code cmd))))
-      ;; `/re/q` / `/re/Q` -> :quit-regex
-      ((and (member op '(#\q #\Q)) (not neg) a1 (null a2)
-            (eq (sed-addr-kind a1) :regex))
-       (values nil :quit-regex
-               (list (sed-addr-regexp a1) (char= op #\Q) (sed-cmd-exit-code cmd))))
-      ;; `-n start~step p` -> :step-print
-      ((and quiet-p (char= op #\p) (not neg) a1 (null a2)
-            (eq (sed-addr-kind a1) :step) (plusp (sed-addr-n2 a1)))
-       (values nil :step-print (cons (sed-addr-n1 a1) (sed-addr-n2 a1))))
-      ;; `start~step F` -> :step-filename
-      ((and (char= op #\F) (not neg) a1 (null a2)
-            (eq (sed-addr-kind a1) :step) (plusp (sed-addr-n2 a1)))
-       (values nil :step-filename (cons (sed-addr-n1 a1) (sed-addr-n2 a1))))
-      (t
-       (values nil nil nil)))))
+        ((eq (sed-addr-kind a1) :regex)
+         (list nil :quit-regex
+               (list (sed-addr-regexp a1) (char= op #\Q)
+                     (sed-cmd-exit-code cmd))))))))
 
+(defun %fast-step (cmd quiet-p)
+  "The values of %ANALYZE-FAST-PROGRAM, as a list, if CMD is `-n start~step p'
+or `start~step F'.  NIL if it is not."
+  (%with-cmd (op a1 a2 neg) cmd
+    (when (and (not neg) (null a2) (%addr-kind-p a1 :step)
+               (plusp (sed-addr-n2 a1)))
+      (let ((data (cons (sed-addr-n1 a1) (sed-addr-n2 a1))))
+        (cond
+          ((and quiet-p (char= op #\p))
+           (list nil :step-print data))
+          ((char= op #\F)
+           (list nil :step-filename data)))))))
+
+(defun %fast-one-command (cmd quiet-p utf8)
+  "The values of %ANALYZE-FAST-PROGRAM, as a list, for the program of the one
+command CMD."
+  (or (%fast-plain-subst cmd quiet-p)
+      (%fast-filter-write cmd)
+      (%fast-regex-range-subst cmd quiet-p)
+      (%fast-regex-range-filter cmd quiet-p)
+      (%fast-not-last-subst cmd quiet-p)
+      (%fast-range-subst cmd quiet-p)
+      (%fast-filter cmd quiet-p)
+      (%fast-translit cmd quiet-p utf8)
+      (%fast-head cmd quiet-p)
+      (%fast-tail cmd quiet-p)
+      (%fast-trim-lines cmd quiet-p)
+      (%fast-quit cmd)
+      (%fast-step cmd quiet-p)
+      (%not-fast)))
+
+(defun %analyze-fast-program (cmds quiet-p utf8)
+  "Classify the commands CMDS, a vector, of a script that is run with -n if
+QUIET-P, and with UTF8 for a UTF-8 locale.  Return the fast substitution, the
+kind of fast kernel that runs the script, or NIL, and the data of the kernel."
+  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (values-list
+   (case (length cmds)
+     (1 (%fast-one-command (svref cmds 0) quiet-p utf8))
+     (2 (or (%fast-head-tail (svref cmds 0) (svref cmds 1) quiet-p)
+            (%fast-trim-pair (svref cmds 0) (svref cmds 1) quiet-p)
+            (%not-fast)))
+     (t (%not-fast)))))
 (defun sr-read-e-arg (sr)
   "Read optional shell command argument for `e'. Returns NIL for 0-arg `e',
 or a UB8-VECTOR for `e command'."
