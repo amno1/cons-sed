@@ -1117,144 +1117,186 @@ an error its kind and errno, or nil three times if no workers are free."
   (with-fd-status (st fd)
     (values (the fixnum (st-mode st)) (the fixnum (st-size st)))))
 
+(defun %dispatch-read-all (program in-fd out-fd threads state last-file-p
+                           filename)
+  "Read all of IN-FD into memory, and run PROGRAM on it.  The other arguments
+are those of PROCESS-FD-MMAP-OR-READ.  Return its values."
+  (declare (type fixnum in-fd out-fd threads)
+           ;; a SAP is boxed to call DISPATCH-PROGRAM
+           (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (multiple-value-bind (vec rerr) (read-all-fd in-fd)
+    (if (null vec)
+        (values +exit-fatal+ :read rerr)
+        (sb-sys:with-pinned-objects (vec)
+          (multiple-value-bind (rc werr)
+              (dispatch-program program (sb-sys:vector-sap vec) (length vec)
+                                out-fd
+                                :threads threads
+                                :state state
+                                :last-file-p last-file-p
+                                :filename filename)
+            (values rc (when werr :write) werr))))))
+
+(defun %dispatch-mapped (program in-fd out-fd size threads state last-file-p
+                         filename partial-p)
+  "Map the file open as IN-FD, SIZE bytes long, and run PROGRAM on it, or read
+it into memory if it cannot be mapped.  PARTIAL-P is true for a program that
+reads only some of the file.  The other arguments are those of
+PROCESS-FD-MMAP-OR-READ.  Return its values."
+  (declare (type fixnum in-fd out-fd size threads)
+           ;; sb-posix:mmap returns boxed objects.
+           (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (when (and (>= size +parallel-min-size+) (not partial-p))
+    (%posix-fadvise in-fd 0 0 +posix-fadv-sequential+))
+  (let ((sap (handler-case (sb-posix:mmap (null-sap) size sb-posix:prot-read
+                                          sb-posix:map-private in-fd 0)
+               (sb-posix:syscall-error () nil))))
+    (if (null sap)
+        (%dispatch-read-all program in-fd out-fd threads state last-file-p
+                            filename)
+        (unwind-protect
+             (progn
+               (when (and (>= size +parallel-min-size+) (not partial-p))
+                 (ignore-errors (%madvise sap size +madv-hugepage+)))
+               (multiple-value-bind (rc werr)
+                   (dispatch-program program sap size out-fd
+                                     :threads threads
+                                     :state state
+                                     :last-file-p last-file-p
+                                     :release-mmap-p (not partial-p)
+                                     :in-fd in-fd
+                                     :filename filename)
+                 (values rc (when werr :write) werr)))
+          (ignore-errors (sb-posix:munmap sap size))))))
+
+(defun %early-parallel (rc kind err)
+  "The values of %EARLY-EXIT for a parallel executor that returned RC, KIND and
+ERR: those, or :CONTINUE if it had no workers to run on."
+  (if rc
+      (values rc kind err)
+      :continue))
+
+(defun %early-quit-line (program in-fd out-fd size threads)
+  "The values of %EARLY-EXIT for the quit-line kernel of PROGRAM."
+  (declare (type fixnum in-fd out-fd size threads))
+  (destructuring-bind (limit before-p exit-code)
+      (sed-program-fast-data program)
+    (declare (ignore before-p)
+             (type fixnum limit exit-code))
+    (let ((delim (sed-program-line-delim program)))
+      (cond ((/= exit-code 0)
+             :continue)
+            ((or (sed-program-quiet-p program) (<= limit 0))
+             (values 0 nil nil))
+            ((or (<= threads 1) (< size +parallel-min-size+) (<= limit 4096))
+             (%process-head-or-quit-fd in-fd out-fd delim 1 limit nil))
+            (t
+             (multiple-value-call #'%early-parallel
+               (%process-head-or-quit-pread-parallel
+                in-fd out-fd size delim 1 limit (min 4 threads))))))))
+
+(defun %early-head (program in-fd out-fd size threads)
+  "The values of %EARLY-EXIT for the head kernel of PROGRAM."
+  (declare (type fixnum in-fd out-fd size threads))
+  (let* ((fdata (sed-program-fast-data program))
+         (n1 (car fdata))
+         (n2 (cdr fdata))
+         (delim (sed-program-line-delim program)))
+    (declare (type fixnum n1 n2))
+    (if (or (<= threads 1) (< size +parallel-min-size+) (<= n2 4096))
+        (%process-head-or-quit-fd in-fd out-fd delim n1 n2 nil)
+        (multiple-value-call #'%early-parallel
+          (%process-head-or-quit-pread-parallel
+           in-fd out-fd size delim n1 n2 (min 4 threads))))))
+
+(defun %early-pread-write (program in-fd out-fd size)
+  "The values of %EARLY-EXIT for the tail, head-and-tail and trim-lines
+kernels of PROGRAM, which are written from the end of the file."
+  (declare (type fixnum in-fd out-fd size))
+  (let ((fdata (sed-program-fast-data program))
+        (delim (sed-program-line-delim program)))
+    (multiple-value-bind (done werr)
+        (ecase (sed-program-fast-kind program)
+          (:tail
+           (%write-tail-pread in-fd size delim out-fd))
+          (:head-tail
+           (%write-head-tail-pread in-fd size delim out-fd))
+          (:trim-lines
+           (%trim-lines-cfr in-fd size delim (car fdata) (cdr fdata) out-fd)))
+      (if done
+          (values (if werr +exit-fatal+ 0) (when werr :write) werr)
+          :continue))))
+
+(defun %early-exit (program in-fd out-fd size threads filename)
+  "Run the kernel of PROGRAM that reads only some of the file open as IN-FD,
+SIZE bytes long, if there is one that applies.  Return its values, or
+:CONTINUE if the whole file is to be mapped.  The other arguments are those
+of PROCESS-FD-MMAP-OR-READ."
+  (declare (type fixnum in-fd out-fd size threads))
+  (case (sed-program-fast-kind program)
+    ((:tail :head-tail :trim-lines)
+     (%early-pread-write program in-fd out-fd size))
+    (:head
+     (%early-head program in-fd out-fd size threads))
+    (:quit-line
+     (%early-quit-line program in-fd out-fd size threads))
+    (:step-filename
+     (let ((fdata (sed-program-fast-data program)))
+       (if (and (> threads 1)
+                (>= size +parallel-min-size+)
+                (not (sed-program-quiet-p program))
+                (>= (the fixnum (cdr fdata)) 16))
+           (multiple-value-call #'%early-parallel
+             (%process-step-filename-pread-parallel
+              in-fd out-fd size (sed-program-line-delim program)
+              (car fdata) (cdr fdata) (string-bytes filename)
+              (min 4 threads)))
+           :continue)))
+    (t
+     :continue)))
+
+(defun %process-regular-file (program in-fd out-fd size threads state
+                              last-file-p filename)
+  "Process the regular file open as IN-FD, SIZE bytes long.  The other
+arguments are those of PROCESS-FD-MMAP-OR-READ.  Return its values."
+  (declare (type fixnum in-fd out-fd size threads))
+  (let ((partial-p (member (sed-program-fast-kind program)
+                           '(:head :tail :head-tail :trim-lines
+                             :quit-line :quit-regex))))
+    (if (zerop size)
+        (values 0 nil nil)
+        (multiple-value-bind (rc kind err)
+            (if (and (null state) last-file-p)
+                (%early-exit program in-fd out-fd size threads filename)
+                :continue)
+          (if (eq rc :continue)
+              (%dispatch-mapped program in-fd out-fd size threads state
+                                last-file-p filename partial-p)
+              (values rc kind err))))))
+
 (defun process-fd-mmap-or-read (program in-fd out-fd
                                 &key (threads (min 8 (ncpus)))
                                      state (last-file-p t) unbuffered
                                      (filename "-"))
   "Process open input descriptor IN-FD with PROGRAM writing to OUT-FD.
-Uses bounded pread/read for early-exit fast paths, zero-copy mmap for regular files,
-and streaming read(2) for pipes/stdin.
+Uses bounded pread/read for early-exit fast paths, zero-copy mmap for regular
+files, and streaming read(2) for pipes/stdin.
 Returns (VALUES EXIT-STATUS KIND ERRNO)."
   (declare (type sed-program program)
            (type fixnum in-fd out-fd threads))
-  ;; sb-posix:mmap returns boxed objects.
-  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
   (multiple-value-bind (mode size) (%fd-mode-and-size in-fd)
-    (unless mode
-      (return-from process-fd-mmap-or-read
-        (values +exit-bad-input+ :read (errno))))
     (cond
+      ((null mode)
+       (values +exit-bad-input+ :read (errno)))
       ((= (logand mode +s-ifmt+) +s-ifreg+)
-       (let* ((fkind (sed-program-fast-kind program))
-              (fdata (sed-program-fast-data program))
-              (delim (sed-program-line-delim program))
-              (single-stream-p (and (null state) last-file-p))
-              (partial-p (member fkind '(:head :tail :head-tail :trim-lines
-                                         :quit-line :quit-regex))))
-         (when (zerop size)
-           (return-from process-fd-mmap-or-read (values 0 nil nil)))
-         (when single-stream-p
-           (case fkind
-             (:tail
-              (multiple-value-bind (done werr)
-                  (%write-tail-pread in-fd size delim out-fd)
-                (when done
-                  (return-from process-fd-mmap-or-read
-                    (values (if werr +exit-fatal+ 0) (when werr :write) werr)))))
-             (:head-tail
-              (multiple-value-bind (done werr)
-                  (%write-head-tail-pread in-fd size delim out-fd)
-                (when done
-                  (return-from process-fd-mmap-or-read
-                    (values (if werr +exit-fatal+ 0) (when werr :write) werr)))))
-             (:trim-lines
-              (multiple-value-bind (done werr)
-                  (%trim-lines-cfr in-fd size delim (car fdata) (cdr fdata) out-fd)
-                (when done
-                  (return-from process-fd-mmap-or-read
-                    (values (if werr +exit-fatal+ 0) (when werr :write) werr)))))
-             (:head
-              (if (or (<= threads 1) (< size +parallel-min-size+) (<= (cdr fdata) 4096))
-                  (return-from process-fd-mmap-or-read
-                    (%process-head-or-quit-fd in-fd out-fd delim
-                                              (car fdata) (cdr fdata) nil))
-                  (multiple-value-bind (rc kind err)
-                      (%process-head-or-quit-pread-parallel in-fd out-fd size delim
-                                                            (car fdata) (cdr fdata)
-                                                            (min 4 threads))
-                    (when rc
-                      (return-from process-fd-mmap-or-read (values rc kind err))))))
-             (:quit-line
-              (destructuring-bind (limit before-p exit-code) fdata
-                (declare (ignore before-p))
-                (when (zerop exit-code)
-                  (cond
-                    ((or (sed-program-quiet-p program) (<= limit 0))
-                     (return-from process-fd-mmap-or-read (values 0 nil nil)))
-                    ((or (<= threads 1) (< size +parallel-min-size+) (<= limit 4096))
-                     (return-from process-fd-mmap-or-read
-                       (%process-head-or-quit-fd in-fd out-fd delim
-                                                 1 limit nil)))
-                    (t
-                     (multiple-value-bind (rc kind err)
-                         (%process-head-or-quit-pread-parallel in-fd out-fd size delim
-                                                               1 limit (min 4 threads))
-                       (when rc
-                         (return-from process-fd-mmap-or-read (values rc kind err)))))))))
-             (:step-filename
-              (when (and (> threads 1)
-                         (>= size +parallel-min-size+)
-                         (not (sed-program-quiet-p program))
-                         (>= (cdr fdata) 16))
-                (multiple-value-bind (rc kind err)
-                    (%process-step-filename-pread-parallel
-                     in-fd out-fd size delim (car fdata) (cdr fdata)
-                     (string-bytes filename) (min 4 threads))
-                  (when rc
-                    (return-from process-fd-mmap-or-read (values rc kind err))))))))
-         (when (and (>= size +parallel-min-size+) (not partial-p))
-           (%posix-fadvise in-fd 0 0 +posix-fadv-sequential+))
-         (let ((sap (handler-case
-                        (sb-posix:mmap (null-sap) size sb-posix:prot-read
-                                       sb-posix:map-private in-fd 0)
-                      (sb-posix:syscall-error () nil))))
-           (if sap
-               (unwind-protect
-                    (progn
-                      (when (and (>= size +parallel-min-size+) (not partial-p))
-                        (ignore-errors
-                          (%madvise sap size +madv-hugepage+)))
-                      (multiple-value-bind (rc werr)
-                          (dispatch-program program sap size out-fd
-                                           :threads threads
-                                           :state state
-                                           :last-file-p last-file-p
-                                           :release-mmap-p (not partial-p)
-                                           :in-fd in-fd
-                                           :filename filename)
-                        (values rc (when werr :write) werr)))
-                 (ignore-errors (sb-posix:munmap sap size)))
-               (multiple-value-bind (vec rerr) (read-all-fd in-fd)
-                 (unless vec
-                   (return-from process-fd-mmap-or-read
-                     (values +exit-fatal+ :read rerr)))
-                 (sb-sys:with-pinned-objects (vec)
-                   (multiple-value-bind (rc werr)
-                       (dispatch-program program (sb-sys:vector-sap vec)
-                                        (length vec) out-fd
-                                        :threads threads
-                                        :state state
-                                        :last-file-p last-file-p
-                                        :filename filename)
-                     (values rc (when werr :write) werr))))))))
+       (%process-regular-file program in-fd out-fd size threads state
+                              last-file-p filename))
       ((sed-program-fast-subst program)
-       (%process-fd-streaming-fast (sed-program-fast-subst program) in-fd out-fd
-                                   :unbuffered unbuffered))
+       (%process-fd-streaming-fast (sed-program-fast-subst program) in-fd
+                                   out-fd :unbuffered unbuffered))
       (t
-       (multiple-value-bind (vec rerr) (read-all-fd in-fd)
-         (unless vec
-           (return-from process-fd-mmap-or-read
-             (values +exit-fatal+ :read rerr)))
-         (sb-sys:with-pinned-objects (vec)
-           (multiple-value-bind (rc werr)
-               (dispatch-program program (sb-sys:vector-sap vec)
-                                (length vec) out-fd
-                                :threads threads
-                                :state state
-                                :last-file-p last-file-p
-                                :filename filename)
-             (values rc (when werr :write) werr))))))))
-
+       (%dispatch-read-all program in-fd out-fd threads state last-file-p
+                           filename)))))
 ;;; Programmatic / REPL API
 
 (defun compile-script (script &key regexp-extended posix quiet
