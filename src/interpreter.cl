@@ -176,43 +176,74 @@ nothing matched."
         (values (slab-buf out) (slab-len out) t)
         (values nil pat-len nil))))
 
-(defun %apply-y-to-buf (y-arg pat-buf pat-len utf8)
-  "Apply y/// transliteration Y-ARG to PAT-BUF[0..PAT-LEN); returns (VALUES BUF LEN)."
-  (declare (type y-spec y-arg) (type ub8-vector pat-buf) (type fixnum pat-len)
+(declaim (inline %y-in-place))
+(defun %y-in-place (lut buf len)
+  "Replace each byte of BUF[0..LEN) by its entry in the table LUT."
+  (declare (type ub8-vector lut buf)
+           (type fixnum len))
+  (dotimes (i len)
+    (setf (aref buf i) (aref lut (aref buf i)))))
+
+(declaim (inline %append-code-point))
+(defun %append-code-point (slab code)
+  "Add the UTF-8 bytes of the code point CODE to SLAB."
+  (dolist (byte (code-to-utf8-bytes code t))
+    (slab-append-byte slab byte)))
+
+(declaim (inline %y-step))
+(defun %y-step (out sap pos len lut table)
+  "Transliterate the character that begins at POS in SAP[0..LEN), and add it to
+OUT.  LUT maps the bytes below 128, and TABLE the other characters and the
+bytes that LUT does not change the whole way.  Return where the next begins."
+  (declare (type out-slab out)
+           (type sb-sys:system-area-pointer sap)
+           (type fixnum pos len)
+           (type ub8-vector lut)
+           (type hash-table table)
+           ;; a SAP is boxed to copy what is not changed
            (sb-ext:muffle-conditions sb-ext:compiler-note))
-  (when (or (yspec-byte-only-p y-arg) (not utf8))
-    (let ((lut (yspec-lut y-arg)))
-      (declare (type ub8-vector lut))
-      (dotimes (i pat-len)
-        (setf (aref pat-buf i) (aref lut (aref pat-buf i)))))
-    (return-from %apply-y-to-buf (values pat-buf pat-len)))
-  (let ((tbl (the hash-table (yspec-map-table y-arg)))
-        (lut (yspec-lut y-arg))
-        (out (make-out-slab :buf (make-array (max 64 (* 2 pat-len))
+  (let ((byte (sb-sys:sap-ref-8 sap pos)))
+    (cond ((< byte 128)
+           (if (or (/= (aref lut byte) byte) (gethash byte table))
+               (%append-code-point out (or (gethash byte table) byte))
+               (slab-append-byte out byte))
+           (1+ pos))
+          (t
+           (multiple-value-bind (code next) (utf8-decode-sap sap pos len)
+             (let ((mapped (gethash code table)))
+               (if mapped
+                   (%append-code-point out mapped)
+                   (slab-append-sap out sap pos next)))
+             next)))))
+
+(declaim (inline %y-utf8))
+(defun %y-utf8 (lut table buf len)
+  "Transliterate the UTF-8 text BUF[0..LEN) into a new buffer.  LUT and TABLE
+are as for %Y-STEP.  Return the buffer and its length."
+  (declare (type ub8-vector lut buf)
+           (type hash-table table)
+           (type fixnum len))
+  (let ((out (make-out-slab :buf (make-array (max 64 (* 2 len))
                                              :element-type '(unsigned-byte 8)))))
-    (declare (type ub8-vector lut))
-    (sb-sys:with-pinned-objects (pat-buf)
-      (loop with sap = (sb-sys:vector-sap pat-buf)
+    (sb-sys:with-pinned-objects (buf)
+      (loop with sap = (sb-sys:vector-sap buf)
             with pos of-type fixnum = 0
-            while (< pos pat-len)
-            do (let ((b (sb-sys:sap-ref-8 sap pos)))
-                 (if (< b 128)
-                     (let ((mapped (aref lut b)))
-                       (if (or (/= mapped b) (gethash b tbl))
-                           (dolist (ob (code-to-utf8-bytes (or (gethash b tbl) b) t))
-                             (slab-append-byte out ob))
-                           (slab-append-byte out b))
-                       (incf pos))
-                     (multiple-value-bind (cp next)
-                         (utf8-decode-sap sap pos pat-len)
-                       (let ((mapped (gethash cp tbl)))
-                         (if mapped
-                             (dolist (ob (code-to-utf8-bytes mapped t))
-                               (slab-append-byte out ob))
-                             (slab-append-sap out sap pos next)))
-                       (setf pos next))))))
+            while (< pos len)
+            do (setf pos (%y-step out sap pos len lut table))))
     (values (slab-buf out) (slab-len out))))
 
+(defun %apply-y-to-buf (y-arg pat-buf pat-len utf8)
+  "Transliterate PAT-BUF[0..PAT-LEN) as the command y does, with the
+specification Y-ARG.  UTF8 is true if the text is UTF-8.  Return the buffer and
+its length, which are new if the text had to grow or shrink."
+  (declare (type y-spec y-arg)
+           (type ub8-vector pat-buf)
+           (type fixnum pat-len))
+  (cond ((or (yspec-byte-only-p y-arg) (not utf8))
+         (%y-in-place (yspec-lut y-arg) pat-buf pat-len)
+         (values pat-buf pat-len))
+        (t
+         (%y-utf8 (yspec-lut y-arg) (yspec-map-table y-arg) pat-buf pat-len))))
 (declaim (inline %emit-pat-slice))
 (defun %emit-pat-slice (slab buf start end delim-p delim)
   (declare (type out-slab slab)
