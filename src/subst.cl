@@ -1476,8 +1476,34 @@ CHUNK-START and CHUNK-END must lie on LINE-DELIM boundaries."
 
 ;;; Refinement 1: zero-allocation check-only pre-pass for -i in-place edits
 
+(declaim (inline %eol-line-matches-p))
+(defun %eol-line-matches-p (in-sap line-start line-end lit lit-len lit0
+                            case-fold has-prefix cs-lo cs-hi min-prefix)
+  "True if an EOL suffix matches the line from LINE-START to LINE-END of the
+memory at IN-SAP.  The arguments after the line are those of %EOL-MATCH-START.
+Unlike it, this wants exactly the MIN-PREFIX bytes before the literal in the
+character set."
+  (declare (type sb-sys:system-area-pointer in-sap)
+           (type fixnum line-start line-end lit-len min-prefix)
+           (type ub8-vector lit)
+           (type (unsigned-byte 8) lit0)
+           (type (unsigned-byte 64) cs-lo cs-hi))
+  (let ((lit-start (- line-end lit-len)))
+    (declare (type fixnum lit-start))
+    (and (>= lit-start line-start)
+         (%eol-lit-match-p in-sap lit-start lit lit-len lit0 case-fold)
+         (or (not has-prefix)
+             (zerop min-prefix)
+             (let ((req-start (- lit-start min-prefix)))
+               (declare (type fixnum req-start))
+               (and (>= req-start line-start)
+                    (loop for p of-type fixnum from req-start below lit-start
+                          always (%eol-in-cs-p (sb-sys:sap-ref-8 in-sap p)
+                                               cs-lo cs-hi))))))))
+
 (defun sed-check-eol-suffix-chunk (es in-sap chunk-start chunk-end)
-  "Return T if EOL-SUFFIX ES matches any line in IN-SAP[CHUNK-START..CHUNK-END)."
+  "True if the EOL suffix ES matches a line in the lines from CHUNK-START to
+CHUNK-END of the memory at IN-SAP."
   (declare (type eol-suffix es)
            (type sb-sys:system-area-pointer in-sap)
            (type fixnum chunk-start chunk-end)
@@ -1501,61 +1527,19 @@ CHUNK-START and CHUNK-END must lie on LINE-DELIM boundaries."
              (type (unsigned-byte 64) cs-lo cs-hi))
     (when (and (zerop lit-len) (or (not has-prefix) (zerop min-prefix)))
       (return-from sed-check-eol-suffix-chunk t))
-    (flet ((in-cs-p (b)
-             (declare (type (unsigned-byte 8) b))
-             (cond ((< b 64) (logbitp b cs-lo))
-                   ((< b 128) (logbitp (- b 64) cs-hi))
-                   (t nil)))
-           (lit-match-p (at)
-             (declare (type fixnum at))
-             (cond
-               ((zerop lit-len) t)
-               ((= lit-len 1)
-                (let ((b (sb-sys:sap-ref-8 in-sap at)))
-                  (declare (type (unsigned-byte 8) b))
-                  (if case-fold
-                      (= (if (<= 65 b 90) (+ b 32) b) lit0)
-                      (= b lit0))))
-               (t
-                (literal-at-sap in-sap at lit case-fold)))))
-      (declare (inline in-cs-p lit-match-p))
-      (macrolet ((check-line (lce)
-                   `(let ((lit-start (- ,lce lit-len)))
-                      (declare (type fixnum lit-start))
-                      (when (and (>= lit-start line-start)
-                                 (lit-match-p lit-start))
-                        (if (or (not has-prefix) (zerop min-prefix))
-                            (return-from sed-check-eol-suffix-chunk t)
-                            (let ((req-start (- lit-start min-prefix)))
-                              (declare (type fixnum req-start))
-                              (when (and (>= req-start line-start)
-                                         (loop for p of-type fixnum from req-start below lit-start
-                                               always (in-cs-p (sb-sys:sap-ref-8 in-sap p))))
-                                (return-from sed-check-eol-suffix-chunk t))))))))
-        #.(let ((width (regex-simd-width 1)))
-            (when (plusp width)
-              `(when (>= (- chunk-end chunk-start) ,width)
-                 (let ((delim-v (%broadcast-8 delim)))
-                   (loop while (<= (+ i ,width) chunk-end)
-                         do (let ((m (the (unsigned-byte 64)
-                                          (%mask-8= (%load-8 in-sap i) delim-v))))
-                              (declare (type (unsigned-byte 64) m))
-                              (loop while (plusp m)
-                                    do (let ((nl (+ i (the (mod 64) (ftzcnt m)))))
-                                         (declare (type fixnum nl))
-                                         (check-line nl)
-                                         (setf line-start (1+ nl)
-                                               m (logand m (1- m))))))
-                            (incf i ,width))))))
-        (loop while (< i chunk-end)
-              do (when (= (sb-sys:sap-ref-8 in-sap i) delim)
-                   (check-line i)
-                   (setf line-start (1+ i)))
-                 (incf i))
-        (when (< line-start chunk-end)
-          (check-line chunk-end))
-        nil))))
-
+    (flet ((check-line (line-end)
+             (declare (type fixnum line-end))
+             (when (%eol-line-matches-p in-sap line-start line-end lit lit-len
+                                        lit0 case-fold has-prefix cs-lo cs-hi
+                                        min-prefix)
+               (return-from sed-check-eol-suffix-chunk t))))
+      (declare (inline check-line))
+      (do-delimiters (nl in-sap i chunk-end delim)
+        (check-line nl)
+        (setf line-start (1+ nl)))
+      (when (< line-start chunk-end)
+        (check-line chunk-end))
+      nil)))
 (defun sed-subst-check-chunk (spec in-sap chunk-start chunk-end registers)
   "Return T if SPEC matches anywhere in [CHUNK-START, CHUNK-END), else NIL.
 Performs zero slab allocation."
