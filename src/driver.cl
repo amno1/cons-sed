@@ -114,167 +114,216 @@ Returns T on full read, NIL on short read or error."
                       (return-from %read-exact-fd nil))))
           finally (return t))))
 
+(declaim (inline %open-fast))
+(defun %open-fast (target flags eloop-only-p)
+  "Open TARGET with FLAGS.  Return the descriptor and nil, or -1 and :FALLBACK
+if the general way is to be tried, or -1 and :ERROR after a message.  That is
+for a symbolic link, and, unless ELOOP-ONLY-P, for a file that may not be
+opened as FLAGS ask."
+  (let ((fd (%open target flags 0)))
+    (declare (type fixnum fd))
+    (if (>= fd 0)
+        (values fd nil)
+        (let ((err (errno)))
+          (cond ((or (= err sb-posix:eloop)
+                     (and (not eloop-only-p)
+                          (or (= err sb-posix:eacces)
+                              (= err sb-posix:erofs))))
+                 (values -1 :fallback))
+                (t
+                 (diag-errno err "couldn't open file ~a" (quote-name target))
+                 (values -1 :error)))))))
+
+
+(declaim (inline %small-buffer))
+(defun %small-buffer (small-state size)
+  "A buffer for SIZE bytes: the one in SMALL-STATE, made larger if it has to
+be, or a new one if there is no state."
+  (declare (type fixnum size))
+  (if small-state
+      (let ((b (the (simple-array (unsigned-byte 8) (*)) (car small-state))))
+        (if (>= (length b) size)
+            b
+            (setf (car small-state)
+                  (make-array (max size (ash (length b) 1))
+                              :element-type '(unsigned-byte 8)))))
+      (make-array (max 1 size) :element-type '(unsigned-byte 8))))
+
+(defun %write-patched (target sap size)
+  "Write the SIZE bytes at SAP over the file TARGET.  Return :DONE, or
+:FALLBACK if the file may not be opened for writing, or :ERROR after a
+message."
+  (declare (type fixnum size))
+  (multiple-value-bind (wfd status)
+      (%open-fast target (logior sb-posix:o-wronly +o-nofollow+) nil)
+    (if status
+        status
+        (unwind-protect
+             (let ((werr (full-write wfd sap size)))
+               (cond (werr
+                      (diag-errno werr "write error")
+                      :error)
+                     (t :done)))
+          (%close wfd)))))
+
 (defun %try-fast-in-place-small-fd (spec target fd size patch-p small-state)
   "Read SIZE bytes from already-open FD into a reusable buffer, check for
 matches, and overwrite directly only on matching equal-length files."
   (declare (type fixnum fd size)
            (sb-ext:muffle-conditions sb-ext:compiler-note))
-  (let ((buf (if small-state
-                 (let ((b (the (simple-array (unsigned-byte 8) (*)) (car small-state))))
-                   (if (>= (length b) size)
-                       b
-                       (setf (car small-state)
-                             (make-array (max size (ash (length b) 1))
-                                         :element-type '(unsigned-byte 8)))))
-                 (make-array (max 1 size) :element-type '(unsigned-byte 8))))
-        (read-ok nil))
-    (unwind-protect
-         (setf read-ok (%read-exact-fd fd buf size))
-      (%close fd))
-    (unless read-ok
-      (return-from %try-fast-in-place-small-fd :fallback))
-    (let ((regs (if small-state
-                    (cdr small-state)
-                    (make-regexp-registers (sspec-regexp spec)))))
-      (sb-sys:with-pinned-objects (buf)
-        (let ((sap (sb-sys:vector-sap buf)))
-          (unless (sed-subst-check-chunk spec sap 0 size regs)
-            (return-from %try-fast-in-place-small-fd :done))
-          (unless patch-p
-            (return-from %try-fast-in-place-small-fd :fallback))
-          (sed-patch-in-place-chunk spec sap 0 size)
-          (let ((wfd (%open target (logior sb-posix:o-wronly +o-nofollow+) 0)))
-            (declare (type fixnum wfd))
-            (when (< wfd 0)
-              (let ((err (errno)))
-                (if (or (= err sb-posix:eacces)
-                        (= err sb-posix:erofs)
-                        (= err sb-posix:eloop))
-                    (return-from %try-fast-in-place-small-fd :fallback)
-                    (progn
-                      (diag-errno err "couldn't open file ~a" (quote-name target))
-                      (return-from %try-fast-in-place-small-fd :error)))))
-            (unwind-protect
-                 (let ((werr (full-write wfd sap size)))
-                   (when werr
-                     (diag-errno werr "write error")
-                     (return-from %try-fast-in-place-small-fd :error)))
-              (%close wfd))
-            :done))))))
+  (let ((buf (%small-buffer small-state size)))
+    (if (not (unwind-protect (%read-exact-fd fd buf size)
+               (%close fd)))
+        :fallback
+        (let ((regs (if small-state
+                        (cdr small-state)
+                        (make-regexp-registers (sspec-regexp spec)))))
+          (sb-sys:with-pinned-objects (buf)
+            (let ((sap (sb-sys:vector-sap buf)))
+              (cond ((not (sed-subst-check-chunk spec sap 0 size regs))
+                     :done)
+                    ((not patch-p)
+                     :fallback)
+                    (t
+                     (sed-patch-in-place-chunk spec sap 0 size)
+                     (%write-patched target sap size)))))))))
+(defun %regular-file-size (fd)
+  "The size of the file open as FD, if it is a regular file with one link, and
+else nil."
+  ;; The status is read through a SAP.
+  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (sb-alien:with-alien ((st-buf (array sb-alien:unsigned-char 256)))
+    (let ((st-sap (sb-alien:alien-sap st-buf)))
+      (and (zerop (%fstat fd st-sap))
+           (= (logand (st-mode st-sap) +s-ifmt+) +s-ifreg+)
+           (= (%st-nlink st-sap) 1)
+           (st-size st-sap)))))
+
+(defun %patch-chunks (spec sap chunks run-workers)
+  "Patch the CHUNKS of the mapped file at SAP in place, in RUN-WORKERS threads."
+  (declare (type simple-vector chunks)
+           (type fixnum run-workers)
+           (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (let ((nchunks (length chunks)))
+    (if (or (= nchunks 1) (= run-workers 1))
+        (loop for i below nchunks
+              for r = (svref chunks i)
+              do (sed-patch-in-place-chunk spec sap (car r) (cdr r)))
+        (run-parallel
+         run-workers
+         (lambda (tid actual buf-sap)
+           (declare (ignore buf-sap))
+           (loop for i of-type fixnum from tid below nchunks by actual
+                 for r = (svref chunks i)
+                 do (sed-patch-in-place-chunk spec sap (car r) (cdr r))))))))
+
+(defun %any-chunk-hit-p (spec sap chunks run-workers small-state)
+  "True if the substitution SPEC matches in some of the CHUNKS of the mapped
+file at SAP, which RUN-WORKERS threads look through.  SMALL-STATE may hold
+registers to use."
+  (declare (type simple-vector chunks)
+           (type fixnum run-workers)
+           (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (let ((nchunks (length chunks)))
+    (if (or (= nchunks 1) (= run-workers 1))
+        (loop with regs = (if small-state
+                              (cdr small-state)
+                              (make-regexp-registers (sspec-regexp spec)))
+              for i below nchunks
+              for r = (svref chunks i)
+              thereis (sed-subst-check-chunk spec sap (car r) (cdr r) regs))
+        (let ((hit-flag (make-array 1 :element-type '(unsigned-byte 8)
+                                      :initial-element 0)))
+          (run-parallel
+           run-workers
+           (lambda (tid actual buf-sap)
+             (declare (ignore buf-sap))
+             (loop with regs = (make-regexp-registers (sspec-regexp spec))
+                   for i of-type fixnum from tid below nchunks by actual
+                   for r = (svref chunks i)
+                   until (plusp (aref hit-flag 0))
+                   when (sed-subst-check-chunk spec sap (car r) (cdr r) regs)
+                     do (setf (aref hit-flag 0) 1)
+                        (loop-finish))))
+          (plusp (aref hit-flag 0))))))
+
+(defun %map-in-place (program spec fd size threads patch-p small-state)
+  "Map the file open as FD, of SIZE bytes, and patch it in place if PATCH-P,
+else only look for matches.  Return :DONE, or :FALLBACK if the general way is
+to be used.  The arguments are those of %TRY-FAST-IN-PLACE."
+  (declare (type fixnum fd size threads)
+           (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (let ((sap (handler-case
+                 (sb-posix:mmap (null-sap) size
+                                (if patch-p
+                                    (logior sb-posix:prot-read
+                                            sb-posix:prot-write)
+                                    sb-posix:prot-read)
+                                (if patch-p
+                                    sb-posix:map-shared
+                                    sb-posix:map-private)
+                                fd 0)
+               (sb-posix:syscall-error () nil))))
+    (if (null sap)
+        :fallback
+        (unwind-protect
+             (let* ((workers (max 1 threads))
+                    (chunks (compute-line-chunks
+                             sap size workers (sed-program-line-delim program)))
+                    (run-workers (min (length chunks) workers)))
+               (cond (patch-p
+                      (%patch-chunks spec sap chunks run-workers)
+                      :done)
+                     ((%any-chunk-hit-p spec sap chunks run-workers
+                                        small-state)
+                      :fallback)
+                     (t :done)))
+          (ignore-errors (sb-posix:munmap sap size))))))
+
+(defun %fast-in-place-large (program spec target fd size threads patch-p
+                             small-state)
+  "The fast path of %TRY-FAST-IN-PLACE for a file open as FD that is more than
++SMALL-IN-PLACE-MAX+ bytes, and that is closed here."
+  (declare (type fixnum fd size threads))
+  (when patch-p
+    (%close fd)
+    (multiple-value-bind (wfd status)
+        (%open-fast target (logior sb-posix:o-rdwr +o-nofollow+) nil)
+      (when status
+        (return-from %fast-in-place-large status))
+      (setf fd wfd)))
+  (unwind-protect
+       (%map-in-place program spec fd size threads patch-p small-state)
+    (%close fd)))
 
 (defun %try-fast-in-place (program target threads &optional small-state)
   "Zero-lstat fast path for -i: O_NOFOLLOW open + stack %fstat; <=128 KiB
-files use read(2), larger files use mmap check-only or direct equal-length patch."
-  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
+files use read(2), larger files use mmap check-only or direct equal-length
+patch.  Return :DONE if the file is done, :ERROR after a message, and
+:FALLBACK if the general way is to be used."
   (let ((spec (sed-program-fast-subst program)))
-    (unless spec
-      (return-from %try-fast-in-place :fallback))
-    (let ((fd (%open target (logior sb-posix:o-rdonly +o-nofollow+) 0)))
-      (declare (type fixnum fd))
-      (when (< fd 0)
-        (let ((err (errno)))
-          (when (= err sb-posix:eloop)
-            (return-from %try-fast-in-place :fallback))
-          (diag-errno err "couldn't open file ~a" (quote-name target))
-          (return-from %try-fast-in-place :error)))
-      (let ((regular-single-p nil)
-            (size 0))
-        (declare (type fixnum size))
-        (sb-alien:with-alien ((st-buf (array sb-alien:unsigned-char 256)))
-          (let ((st-sap (sb-alien:alien-sap st-buf)))
-            (when (zerop (%fstat fd st-sap))
-              (when (and (= (logand (st-mode st-sap) +s-ifmt+) +s-ifreg+)
-                         (= (%st-nlink st-sap) 1))
-                (setf regular-single-p t
-                      size (st-size st-sap))))))
-        (unless regular-single-p
-          (%close fd)
-          (return-from %try-fast-in-place :fallback))
-        (when (zerop size)
-          (%close fd)
-          (return-from %try-fast-in-place :done))
-        (let ((patch-p (sed-patch-in-place-p spec)))
-          (when (<= size +small-in-place-max+)
-            ;; Transfers ownership of FD to %try-fast-in-place-small-fd.
-            (return-from %try-fast-in-place
-              (%try-fast-in-place-small-fd spec target fd size patch-p small-state)))
-          ;; Large regular file (> 128 KiB): mmap check-only or MAP_SHARED patch.
-          (when patch-p
-            (%close fd)
-            (setf fd (%open target (logior sb-posix:o-rdwr +o-nofollow+) 0))
-            (when (< fd 0)
-              (let ((err (errno)))
-                (if (or (= err sb-posix:eacces)
-                        (= err sb-posix:erofs)
-                        (= err sb-posix:eloop))
-                    (return-from %try-fast-in-place :fallback)
-                    (progn
-                      (diag-errno err "couldn't open file ~a" (quote-name target))
-                      (return-from %try-fast-in-place :error))))))
-          (unwind-protect
-               (let* ((prot (if patch-p
-                                (logior sb-posix:prot-read sb-posix:prot-write)
-                                sb-posix:prot-read))
-                      (mflags (if patch-p sb-posix:map-shared sb-posix:map-private))
-                      (sap (handler-case (sb-posix:mmap (null-sap) size prot mflags fd 0)
-                             (sb-posix:syscall-error () nil))))
-                 (unless sap
-                   (return-from %try-fast-in-place :fallback))
-                 (unwind-protect
-                      (let* ((workers (max 1 threads))
-                             (chunks (compute-line-chunks
-                                      sap size workers
-                                      (sed-program-line-delim program)))
-                             (nchunks (length chunks))
-                             (run-workers (min nchunks workers)))
-                        (if patch-p
-                            (progn
-                              (if (or (= nchunks 1) (= run-workers 1))
-                                  (loop for i below nchunks
-                                        for r = (svref chunks i)
-                                        do (sed-patch-in-place-chunk
-                                            spec sap (car r) (cdr r)))
-                                  (run-parallel
-                                   run-workers
-                                   (lambda (tid actual buf-sap)
-                                     (declare (ignore buf-sap))
-                                     (loop for i of-type fixnum from tid below nchunks by actual
-                                           for r = (svref chunks i)
-                                           do (sed-patch-in-place-chunk
-                                               spec sap (car r) (cdr r))))))
-                              :done)
-                            (let ((any-hit nil))
-                              (if (or (= nchunks 1) (= run-workers 1))
-                                  (let ((regs (if small-state
-                                                  (cdr small-state)
-                                                  (make-regexp-registers
-                                                   (sspec-regexp spec)))))
-                                    (dotimes (i nchunks)
-                                      (let ((r (svref chunks i)))
-                                        (when (sed-subst-check-chunk
-                                               spec sap (car r) (cdr r) regs)
-                                          (setf any-hit t)
-                                          (return)))))
-                                  (let ((hit-flag (make-array 1 :element-type '(unsigned-byte 8)
-                                                                :initial-element 0)))
-                                    (run-parallel
-                                     run-workers
-                                     (lambda (tid actual buf-sap)
-                                       (declare (ignore buf-sap))
-                                       (let ((regs (make-regexp-registers
-                                                    (sspec-regexp spec))))
-                                         (loop while (zerop (aref hit-flag 0))
-                                               for i of-type fixnum from tid below nchunks by actual
-                                               for r = (svref chunks i)
-                                               when (sed-subst-check-chunk
-                                                     spec sap (car r) (cdr r) regs)
-                                                 do (setf (aref hit-flag 0) 1)
-                                                    (return)))))
-                                    (setf any-hit (plusp (aref hit-flag 0)))))
-                              (if any-hit :fallback :done))))
-                   (ignore-errors (sb-posix:munmap sap size))))
-            (%close fd)))))))
-
+    (if (null spec)
+        :fallback
+        (multiple-value-bind (fd status)
+            (%open-fast target (logior sb-posix:o-rdonly +o-nofollow+) t)
+          (if status
+              status
+              (let ((size (%regular-file-size fd)))
+                (cond ((null size)
+                       (%close fd)
+                       :fallback)
+                      ((zerop size)
+                       (%close fd)
+                       :done)
+                      (t
+                       (let ((patch-p (sed-patch-in-place-p spec)))
+                         ;; The descriptor goes to the function that is called.
+                         (if (<= size +small-in-place-max+)
+                             (%try-fast-in-place-small-fd
+                              spec target fd size patch-p small-state)
+                             (%fast-in-place-large
+                              program spec target fd size threads patch-p
+                              small-state)))))))))))
 (defun %process-in-place-file (program path suffix follow-symlinks threads
                                &optional small-state)
   "Edit PATH in-place with optional backup SUFFIX. Returns exit status (0 or 4)."
