@@ -2379,73 +2379,136 @@ Returns (VALUES OFFSET REMAINING-COUNT)."
            (optimize (speed 3) (safety 1)))
   (simd-find-nth-u8-sap-forward sap start end delim target-count))
 
+(defun %resolve-lines-serial (sap len delim need1 need2)
+  "The byte range of the lines after the first NEED1 lines, up to the line
+NEED2, of the memory at SAP that is LEN bytes long with lines ending in DELIM,
+found from the start in one thread.  Return its start and end."
+  (declare (type sb-sys:system-area-pointer sap)
+           (type fixnum len need1 need2)
+           (type (unsigned-byte 8) delim))
+  (multiple-value-bind (off1 rem1)
+      (if (zerop need1)
+          (values 0 0)
+          (%find-nth-delim-forward sap 0 len delim need1))
+    (declare (type fixnum off1 rem1))
+    (if (and (plusp need1) (or (plusp rem1) (>= off1 len)))
+        (values len len)
+        (values off1 (%find-nth-delim-forward sap off1 len delim
+                                              (- need2 need1))))))
+
+(defun %count-wave (sap win-start wchunks step len delim counts)
+  "Count the DELIM bytes in each of the WCHUNKS chunks of STEP bytes from
+WIN-START of the memory at SAP, which is LEN bytes long, in parallel, and put
+the counts in COUNTS."
+  (declare (type sb-sys:system-area-pointer sap)
+           (type fixnum win-start wchunks step len)
+           (type (unsigned-byte 8) delim)
+           (type fixnum-vector counts))
+  (multiple-value-bind (actual err)
+      (run-parallel
+       wchunks
+       (lambda (tid actual-nthreads buf-sap)
+         (declare (ignore buf-sap))
+         (loop for c of-type fixnum from tid below wchunks by actual-nthreads
+               for s of-type fixnum = (+ win-start (the fixnum (* c step)))
+               for e of-type fixnum = (min len (+ s step))
+               do (setf (aref counts c)
+                        (if (< s e) (simd-count-u8-sap sap s e delim) 0)))))
+    (declare (ignore actual))
+    (when err
+      (error err))))
+
+(defstruct (line-search (:conc-name ls-) (:copier nil))
+  "How far the search for a range of lines has come: the DELIM bytes CUM before
+the chunk that is looked at, and the start OFF1 and end OFF2 of the range, where
+OFF1 is negative until it is found."
+  (cum 0 :type fixnum)
+  (off1 0 :type fixnum)
+  (off2 0 :type fixnum))
+
+(defun %line-search-bounds (ls len)
+  "The start and the end of the range that the line search LS found, or
+LEN twice if it did not find the start.  LEN is the length of the memory."
+  (declare (type line-search ls)
+           (type fixnum len))
+  (let ((off1 (ls-off1 ls)))
+    (if (< off1 0)
+        (values len len)
+        (values off1 (max off1 (ls-off2 ls))))))
+
+(defun %search-wave (ls sap counts wchunks win-start step len delim need1
+                     need2)
+  "Look for the start and the end of the lines in the WCHUNKS chunks of a wave
+that begin at WIN-START, which have the DELIM counts COUNTS, and note what is
+found in the line search LS.  NEED1 and NEED2 are how many delimiters come
+before the range and before its end.  The other arguments are those of
+%COUNT-WAVE.  Return true when the end has been found."
+  (declare (type line-search ls)
+           (type sb-sys:system-area-pointer sap)
+           (type fixnum-vector counts)
+           (type fixnum wchunks win-start step len need1 need2)
+           (type (unsigned-byte 8) delim))
+  (dotimes (c wchunks nil)
+    (let* ((cnt (aref counts c))
+           (cum (ls-cum ls))
+           (next-cum (+ cum cnt))
+           (cs (+ win-start (the fixnum (* c step))))
+           (ce (min len (+ cs step))))
+      (declare (type fixnum cnt cum next-cum cs ce))
+      (when (and (< (ls-off1 ls) 0) (>= next-cum need1))
+        (setf (ls-off1 ls)
+              (%find-nth-delim-forward sap cs ce delim (- need1 cum))))
+      (when (>= next-cum need2)
+        (setf (ls-off2 ls)
+              (%find-nth-delim-forward sap cs ce delim (- need2 cum)))
+        (return t))
+      (setf (ls-cum ls) next-cum))))
+
 (defun sed-resolve-line-bounds-sap (sap len delim n1 n2
-                                      &key (threads (min 8 (ncpus)))
-                                           release-mmap-p)
-  "Resolve byte range [OFF1..OFF2) spanning 1-based lines N1..N2 inclusive in SAP[0..LEN)."
+                                    &key (threads (min 8 (ncpus)))
+                                         release-mmap-p)
+  "Return the start and the end of the bytes of the lines N1 to N2, counted
+from 1 and including both, of the memory at SAP that is LEN bytes long, with
+lines ending in DELIM.  THREADS count the delimiters of a large range."
   (declare (type sb-sys:system-area-pointer sap)
            (type fixnum len n1 n2 threads)
            (type (unsigned-byte 8) delim)
            (ignore release-mmap-p)
            (sb-ext:muffle-conditions sb-ext:compiler-note))
-  (when (or (<= len 0) (> n1 n2))
-    (return-from sed-resolve-line-bounds-sap (values len len)))
   (let ((need1 (1- n1))
         (need2 n2))
     (declare (type fixnum need1 need2))
-    (when (or (< len +parallel-min-size+) (<= need2 4096) (<= threads 1))
-      (multiple-value-bind (off1 rem1)
-          (if (zerop need1)
-              (values 0 0)
-              (%find-nth-delim-forward sap 0 len delim need1))
-        (if (and (plusp need1) (or (plusp rem1) (>= off1 len)))
-            (return-from sed-resolve-line-bounds-sap (values len len))
-            (let ((off2 (%find-nth-delim-forward sap off1 len delim (- need2 need1))))
-              (return-from sed-resolve-line-bounds-sap (values off1 off2))))))
-    (let* ((workers (min (max 1 threads) 4))
-           (est-bytes (min len (max (* 4 1024 1024)
-                                    (ash (min need2 (ash most-positive-fixnum -6)) 6))))
-           (raw-step (max (* 512 1024) (min (* 4 1024 1024) (ceiling est-bytes workers))))
-           (step (logand (+ raw-step 4095) (lognot 4095)))
-           (counts (make-array workers :element-type 'fixnum :initial-element 0))
-           (win-start 0)
-           (cum 0)
-           (off1 (if (zerop need1) 0 -1))
-           (off2 len))
-      (declare (type fixnum workers est-bytes raw-step step win-start cum off1 off2))
-      (ignore-errors (%madvise sap est-bytes +madv-hugepage+))
-      (loop while (< win-start len)
-            for rem-bytes of-type fixnum = (- len win-start)
-            for wchunks of-type fixnum = (min workers (ceiling rem-bytes step))
-            do (multiple-value-bind (actual err)
-                   (run-parallel
-                    wchunks
-                    (lambda (tid actual-nthreads buf-sap)
-                      (declare (ignore buf-sap))
-                      (loop for c of-type fixnum from tid below wchunks by actual-nthreads
-                            for s of-type fixnum = (+ win-start (* c step))
-                            for e of-type fixnum = (min len (+ s step))
-                            do (setf (aref counts c)
-                                     (if (< s e) (simd-count-u8-sap sap s e delim) 0)))))
-                 (declare (ignore actual))
-                 (when err (error err)))
-               (dotimes (c wchunks)
-                 (let* ((cnt (aref counts c))
-                        (next-cum (+ cum cnt))
-                        (cs (+ win-start (* c step)))
-                        (ce (min len (+ cs step))))
-                   (when (and (< off1 0) (>= next-cum need1))
-                     (setf off1 (%find-nth-delim-forward sap cs ce delim (- need1 cum))))
-                   (when (>= next-cum need2)
-                     (setf off2 (%find-nth-delim-forward sap cs ce delim (- need2 cum)))
-                     (return-from sed-resolve-line-bounds-sap
-                       (values (if (< off1 0) len off1)
-                               (max (if (< off1 0) len off1) off2))))
-                   (setf cum next-cum)))
-               (incf win-start (* wchunks step)))
-      (when (< off1 0)
-        (setf off1 len off2 len))
-      (values off1 (max off1 off2)))))
+    (cond
+      ((or (<= len 0) (> n1 n2))
+       (values len len))
+      ((or (< len +parallel-min-size+) (<= need2 4096) (<= threads 1))
+       (%resolve-lines-serial sap len delim need1 need2))
+      (t
+       (let* ((workers (min (max 1 threads) 4))
+              (est-bytes (min len (max (* 4 1024 1024)
+                                       (ash (min need2
+                                                 (ash most-positive-fixnum -6))
+                                            6))))
+              (raw-step (max (* 512 1024)
+                             (min (* 4 1024 1024)
+                                  (ceiling est-bytes workers))))
+              (step (logand (+ raw-step 4095) (lognot 4095)))
+              (counts (make-array workers :element-type 'fixnum
+                                          :initial-element 0))
+              (ls (make-line-search :off1 (if (zerop need1) 0 -1)
+                                    :off2 len)))
+         (declare (type fixnum workers est-bytes raw-step step))
+         (ignore-errors (%madvise sap est-bytes +madv-hugepage+))
+         (loop for win-start of-type fixnum = 0
+                 then (+ win-start (* wchunks step))
+               for wchunks of-type fixnum
+                 = (min workers (ceiling (- len win-start) step))
+               while (< win-start len)
+               do (%count-wave sap win-start wchunks step len delim counts)
+                  (when (%search-wave ls sap counts wchunks win-start step
+                                      len delim need1 need2)
+                    (return (%line-search-bounds ls len)))
+               finally (return (%line-search-bounds ls len))))))))
 
 (defun %write-sap-streaming (out-fd sap start end &key release-mmap-p in-fd)
   "Write SAP[START..END) to OUT-FD."
