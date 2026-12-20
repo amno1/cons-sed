@@ -2158,8 +2158,39 @@ searching the bytes with SIMD."
     (unless keep-matching-p
       (%slab-keep-rest out-slab sap start end pos))))
 
-(defun %filter-chunk-prefiltered (regexp pf keep-matching-p sap start end out-slab
-                                  regs)
+(declaim (inline %candidate-line-matches-p))
+(defun %candidate-line-matches-p (regexp bol-pf-p jit-sap jit-pf-sap jit-pf-skip
+                                  sap cand line-start cend regs regs-sap)
+  "Say whether the line LINE-START..CEND of the memory at SAP, with the
+candidate of the prefilter at CAND, matches REGEXP.  BOL-PF-P is true if the
+prefilter looks for a match at the start of a line.  JIT-SAP, JIT-PF-SAP and
+JIT-PF-SKIP are the compiled code of REGEXP and of its prefilter.  REGS and
+its address REGS-SAP hold the registers."
+  (declare (type compiled-regexp regexp)
+           (type sb-sys:system-area-pointer sap)
+           (type fixnum jit-pf-skip cand line-start cend)
+           (type (or null sb-sys:system-area-pointer) jit-sap jit-pf-sap)
+           (type fixnum-vector regs)
+           (optimize (speed 3) (safety 0)))
+  (let ((m (if (<= cand cend)
+               (%match-cand-in-sap regexp jit-sap jit-pf-sap jit-pf-skip sap
+                                   cand line-start cend regs regs-sap)
+               -1)))
+    (declare (type fixnum m))
+    (cond
+      ((>= m 0) t)
+      (bol-pf-p nil)
+      (t
+       (let ((next-try (if (<= m -3)
+                           (- -2 m)
+                           (%next-start nil sap (re-utf8 regexp) cand cend))))
+         (declare (type fixnum next-try))
+         (and (<= next-try cend)
+              (not (null (search-sap regexp sap next-try cend line-start cend
+                                     cend regs)))))))))
+
+(defun %filter-chunk-prefiltered (regexp pf keep-matching-p sap start end
+                                  out-slab regs)
   "Filter SAP[START..END) with REGEXP, which has the prefilter PF: find a
 candidate with SIMD, then match only the line of the candidate."
   (declare (type compiled-regexp regexp)
@@ -2181,46 +2212,25 @@ candidate with SIMD, then match only the line of the candidate."
     (sb-sys:with-pinned-objects (regs)
       (let ((regs-sap (sb-sys:vector-sap regs)))
         (declare (ignorable regs-sap))
-        (flet ((candidate-matches-p (cand line-start cend)
-                 ;; Does the line LINE-START..CEND, with the candidate at
-                 ;; CAND, match?
-                 (declare (type fixnum cand line-start cend))
-                 (let ((m (if (<= cand cend)
-                              (%match-cand-in-sap regexp jit-sap jit-pf-sap
-                                                  jit-pf-skip sap cand line-start
-                                                  cend regs regs-sap)
-                              -1)))
-                   (declare (type fixnum m))
-                   (cond
-                     ((>= m 0) t)
-                     (bol-pf-p nil)
-                     (t
-                      (let ((next-try (if (<= m -3)
-                                          (- -2 m)
-                                          (%next-start nil sap (re-utf8 regexp)
-                                                       cand cend))))
-                        (declare (type fixnum next-try))
-                        (and (<= next-try cend)
-                             (not (null (search-sap regexp sap next-try cend
-                                                    line-start cend cend
-                                                    regs))))))))))
-          (loop while (< pos end)
-                for cand of-type fixnum =
-                  (prefilter-candidate-sap regexp sap pos end pos end end)
-                do (when (or (< cand 0) (>= cand end))
-                     (return))
-                   (multiple-value-bind (line-start cend rec-end)
-                       (%line-bounds sap pos cand cand end delim)
-                     (declare (type fixnum line-start cend rec-end))
-                     (when (candidate-matches-p cand line-start cend)
-                       (cond
-                         (keep-matching-p
-                          (slab-append-sap out-slab sap line-start rec-end))
-                         (t
-                          (when (> line-start copy-start)
-                            (slab-append-sap out-slab sap copy-start line-start))
-                          (setf copy-start rec-end))))
-                     (setf pos rec-end))))))
+        (loop while (< pos end)
+              for cand of-type fixnum =
+                (prefilter-candidate-sap regexp sap pos end pos end end)
+              do (when (or (< cand 0) (>= cand end))
+                   (return))
+                 (multiple-value-bind (line-start cend rec-end)
+                     (%line-bounds sap pos cand cand end delim)
+                   (declare (type fixnum line-start cend rec-end))
+                   (when (%candidate-line-matches-p
+                          regexp bol-pf-p jit-sap jit-pf-sap jit-pf-skip sap
+                          cand line-start cend regs regs-sap)
+                     (cond
+                       (keep-matching-p
+                        (slab-append-sap out-slab sap line-start rec-end))
+                       (t
+                        (when (> line-start copy-start)
+                          (slab-append-sap out-slab sap copy-start line-start))
+                        (setf copy-start rec-end))))
+                   (setf pos rec-end)))))
     (unless keep-matching-p
       (%slab-keep-rest out-slab sap start end copy-start))))
 
