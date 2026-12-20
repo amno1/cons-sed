@@ -3255,9 +3255,73 @@ released as it is written if RELEASE-MMAP-P.  Return a write errno, or NIL."
                   (%bp-run bp k))))))
       (release-workers lease))))
 
+(defmacro do-delimiter-masks ((mask base) (sap i end delim) &body body)
+  "Run BODY with MASK a bit mask of where the byte DELIM is in the vector of
+the memory at the SAP that begins at BASE, for each whole vector from the
+variable I to END.  I is advanced to where the vectors end.  Nothing is
+run where there are no vectors."
+  (let ((width (the fixnum (regex-simd-width 1)))
+        (delim-v (gensym "DELIM-V")))
+    (when (plusp width)
+      `(when (>= (- ,end ,i) ,width)
+         (let ((,delim-v (%broadcast-8 ,delim)))
+           (loop while (<= (+ ,i ,width) ,end)
+                 do (let ((,mask (the (unsigned-byte 64)
+                                      (%mask-8= (%load-8 ,sap ,i) ,delim-v)))
+                          (,base ,i))
+                      (declare (type (unsigned-byte 64) ,mask)
+                               (type fixnum ,base))
+                      ,@body)
+                    (incf ,i ,width)))))))
+
+(defmacro select-in-mask ((m cnt base) (rem line-start) (slab in-sap step)
+                          &body after-select)
+  "Select the lines of `start~step' that end in a vector, and add them to the
+slab SLAB of the memory at IN-SAP.  M has a bit set for each delimiter in the
+vector at BASE, and CNT is the number of them.  The variables REM, which
+counts the delimiters to pass before the next selected line ends, and
+LINE-START, where the next line begins, are updated.  AFTER-SELECT runs after
+each line that is selected."
+  `(cond
+     ((zerop ,cnt))
+     ((and (plusp ,rem) (< ,cnt ,rem))
+      (decf ,rem ,cnt))
+     (t
+      (loop with bits-left of-type fixnum = ,cnt
+            while (plusp ,m)
+            do (cond
+                 ((zerop ,rem)
+                  ;; The line that ends at this delimiter is selected.
+                  (let ((nl (+ ,base (the (mod 64) (ftzcnt ,m)))))
+                    (declare (type fixnum nl))
+                    (slab-append-sap ,slab ,in-sap ,line-start (1+ nl))
+                    (setf ,line-start (1+ nl)
+                          ,rem (1- ,step)))
+                  (setf ,m (logand ,m (1- ,m)))
+                  (decf bits-left)
+                  ,@after-select)
+                 ((< bits-left ,rem)
+                  (decf ,rem bits-left)
+                  (return))
+                 (t
+                  ;; Drop REM - 1 delimiters; the next one ends a line that
+                  ;; is not selected.
+                  (loop repeat (1- ,rem)
+                        do (setf ,m (logand ,m (1- ,m))))
+                  (setf ,line-start (1+ (+ ,base (the (mod 64)
+                                                      (ftzcnt ,m))))
+                        ,m (logand ,m (1- ,m)))
+                  (decf bits-left ,rem)
+                  (setf ,rem 0)))))))
+
 (defun %sed-step-small-span (in-sap cs ce delim start step lno slab
-                             &optional out-fd (flush-at (* 1024 1024)) release-mmap-p)
-  "Single-loop SIMD bitmask extractor for `-n start~step p` with small STEP (<= 32)."
+                             &optional out-fd (flush-at (* 1024 1024))
+                                       release-mmap-p)
+  "Add to SLAB the lines selected by `-n start~step p' with STEP up to 32, from
+the lines CS to CE of the memory at IN-SAP, whose first line is LNO and which
+end in DELIM.  Write SLAB to OUT-FD, if it is given, whenever it has FLUSH-AT
+bytes, and release the memory written if RELEASE-MMAP-P.  Return a write
+errno, or NIL."
   (declare (type sb-sys:system-area-pointer in-sap)
            (type fixnum cs ce start step lno flush-at)
            (type (unsigned-byte 8) delim)
@@ -3265,12 +3329,11 @@ released as it is written if RELEASE-MMAP-P.  Return a write errno, or NIL."
            (optimize (speed 3) (safety 0) (debug 0)))
   (when (>= cs ce)
     (return-from %sed-step-small-span nil))
-  (let* ((target (%next-step-line lno start step))
-         (rem (- target lno))
+  (let* ((rem (- (%next-step-line lno start step) lno))
          (line-start cs)
          (i cs)
          (released-to (logand (+ cs 4095) (lognot 4095))))
-    (declare (type fixnum target rem line-start i released-to))
+    (declare (type fixnum rem line-start i released-to))
     (flet ((maybe-flush (done-pos)
              (declare (type fixnum done-pos))
              (when (and out-fd (>= (slab-len slab) flush-at))
@@ -3279,77 +3342,34 @@ released as it is written if RELEASE-MMAP-P.  Return a write errno, or NIL."
                    (return-from %sed-step-small-span werr)))
                (slab-reset slab)
                (when release-mmap-p
-                 (setf released-to (%release-mmap-prefix in-sap released-to done-pos)))))
-           (select-line (nl)
-             ;; The line that ends at the delimiter NL is selected.
-             (declare (type fixnum nl))
-             (slab-append-sap slab in-sap line-start (1+ nl))
-             (setf line-start (1+ nl)
-                   rem (1- step))))
-      (declare (inline maybe-flush select-line))
-      (flet ((scan-mask (m cnt base)
-               ;; M has a bit set for each delimiter in the vector at BASE,
-               ;; and CNT is the number of them.  REM counts the delimiters
-               ;; to pass before the next selected line ends.
-               (declare (type (unsigned-byte 64) m)
-                        (type fixnum cnt base))
-               (cond
-                 ((zerop cnt))
-                 ((and (plusp rem) (< cnt rem))
-                  (decf rem cnt))
-                 (t
-                  (loop with bits-left of-type fixnum = cnt
-                        while (plusp m)
-                        do (cond
-                             ((zerop rem)
-                              (select-line (+ base (the (mod 64) (ftzcnt m))))
-                              (setf m (logand m (1- m)))
-                              (decf bits-left)
-                              (maybe-flush line-start))
-                             ((< bits-left rem)
-                              (decf rem bits-left)
-                              (return))
-                             (t
-                              ;; Drop REM - 1 delimiters; the next one ends
-                              ;; a line that is not selected.
-                              (loop repeat (1- rem)
-                                    do (setf m (logand m (1- m))))
-                              (setf line-start
-                                    (1+ (+ base (the (mod 64) (ftzcnt m))))
-                                    m (logand m (1- m)))
-                              (decf bits-left rem)
-                              (setf rem 0))))))))
-        (declare (inline scan-mask)
-                 (ignorable (function scan-mask)))
-        #.(let ((width (regex-simd-width 1)))
-            (when (plusp width)
-              `(when (>= (- ce cs) ,width)
-                 (let ((delim-v (%broadcast-8 delim)))
-                   (loop while (<= (+ i ,width) ce)
-                         do (let ((m (the (unsigned-byte 64)
-                                          (%mask-8= (%load-8 in-sap i) delim-v))))
-                              (declare (type (unsigned-byte 64) m))
-                              (scan-mask m (fpopcount m) i))
-                            (incf i ,width))))))
-        (loop while (< i ce)
-              do (when (= (sb-sys:sap-ref-8 in-sap i) delim)
-                   (cond
-                     ((zerop rem)
-                      (select-line i)
-                      (maybe-flush line-start))
-                     (t
-                      (decf rem)
-                      (when (zerop rem)
-                        (setf line-start (1+ i))))))
-                 (incf i))
-        (when (and (zerop rem) (< line-start ce))
-          (slab-append-sap slab in-sap line-start ce))
-        (when (and out-fd (plusp (slab-len slab)))
-          (let ((werr (%flush-slab (the fixnum out-fd) slab)))
-            (when werr
-              (return-from %sed-step-small-span werr)))
-          (slab-reset slab))
-        nil))))
+                 (setf released-to
+                       (%release-mmap-prefix in-sap released-to done-pos))))))
+      (declare (inline maybe-flush))
+      (do-delimiter-masks (m base) (in-sap i ce delim)
+        (let ((cnt (fpopcount m)))
+          (select-in-mask (m cnt base) (rem line-start) (slab in-sap step)
+            (maybe-flush line-start))))
+      (loop while (< i ce)
+            do (when (= (sb-sys:sap-ref-8 in-sap i) delim)
+                 (cond
+                   ((zerop rem)
+                    (slab-append-sap slab in-sap line-start (1+ i))
+                    (setf line-start (1+ i)
+                          rem (1- step))
+                    (maybe-flush line-start))
+                   (t
+                    (decf rem)
+                    (when (zerop rem)
+                      (setf line-start (1+ i))))))
+               (incf i))
+      (when (and (zerop rem) (< line-start ce))
+        (slab-append-sap slab in-sap line-start ce))
+      (when (and out-fd (plusp (slab-len slab)))
+        (let ((werr (%flush-slab (the fixnum out-fd) slab)))
+          (when werr
+            (return-from %sed-step-small-span werr)))
+        (slab-reset slab))
+      nil)))
 
 (defun %sed-step-chunk-jump (in-sap cs ce delim start step lno slab filename-bytes quiet-p)
   "Jumping or small-step SIMD extractor over line-aligned SAP[CS..CE) from 1-based LNO."
