@@ -990,223 +990,298 @@ or a UB8-VECTOR for `e command'."
           (t (vector-push-extend ch out)))))
     (codes-to-utf8-vector (map 'list #'char-code out) (sr-utf8 sr))))
 
+(defstruct (script-parse (:conc-name cp-) (:copier nil))
+  "What is known while a script is compiled: the reader SR, the commands and
+labels so far, the indices of the blocks that are open, whether -n is on,
+the default length of `l', and the addresses and `!' of the command that
+is being read."
+  (sr (make-script-reader) :type script-reader)
+  (cmds (make-array 16 :adjustable t :fill-pointer 0)
+   :type (and (vector t) (not simple-array)))
+  (labels (make-hash-table :test 'equal) :type hash-table)
+  (blocks nil :type list)
+  (quiet-p nil)
+  (line-length 70)
+  (addr1 nil :type (or null sed-addr))
+  (addr2 nil :type (or null sed-addr))
+  (negated nil :type boolean))
+
+(defun %cp-push (cp op &rest slots)
+  "Add the command OP, with the addresses of CP and the slots SLOTS, which are
+keyword arguments of MAKE-SED-CMD, to the commands of CP."
+  (declare (type script-parse cp))
+  (vector-push-extend (apply #'make-sed-cmd
+                             :addr1 (cp-addr1 cp) :addr2 (cp-addr2 cp)
+                             :negated (cp-negated cp) :op op slots)
+                      (cp-cmds cp)))
+
+(defun %read-addr2 (sr)
+  "Read the address after the comma of a range from the script SR."
+  (or (sr-read-addr2 sr)
+      (%sr-error sr "unexpected ','" 1)))
+
+(defun %check-line-zero (sr addr1 addr2)
+  "Signal an error if the addresses ADDR1 and ADDR2 of a command of the script
+SR use the line 0 where it is not allowed: only in `0,/RE/' without -posix."
+  (when (and addr1 (eq (sed-addr-kind addr1) :line)
+             (zerop (sed-addr-n1 addr1))
+             (or (sr-posix sr) (null addr2)
+                 (not (eq (sed-addr-kind addr2) :regex))))
+    (%sr-error sr "invalid usage of line address 0" 1)))
+
+(defun %read-negation (sr)
+  "Read the `!'s of a command from the script SR.  Return true if there was
+one."
+  (loop with negated = nil
+        while (eql (sr-peek sr) #\!)
+        do (when negated
+             (%sr-error sr "multiple '!'s" 1))
+           (setf negated t)
+           (incf (sr-pos sr))
+           (sr-skip-hspaces sr)
+        finally (return negated)))
+
+(defun %read-addresses (cp)
+  "Read the addresses and the `!' before a command of the script of CP into
+CP."
+  (let* ((sr (cp-sr cp))
+         (addr1 (sr-read-address sr))
+         (addr2 nil))
+    (sr-skip-hspaces sr)
+    (when (and addr1 (eql (sr-peek sr) #\,))
+      (incf (sr-pos sr))
+      (setf addr2 (%read-addr2 sr)))
+    (%check-line-zero sr addr1 addr2)
+    (sr-skip-hspaces sr)
+    (setf (cp-addr1 cp) addr1
+          (cp-addr2 cp) addr2
+          (cp-negated cp) (%read-negation sr))))
+
+(defun %parse-block-open (cp)
+  "Add a `{' command to CP."
+  (push (%cp-push cp #\{ :arg 0) (cp-blocks cp)))
+
+(defun %parse-block-close (cp)
+  "Read a `}' of the script of CP, and give the block it closes its end."
+  (let ((sr (cp-sr cp)))
+    (unless (cp-blocks cp)
+      (%sr-error sr "unexpected '}'"))
+    (sr-end-of-command sr)
+    (setf (sed-cmd-arg (aref (cp-cmds cp) (pop (cp-blocks cp))))
+          (fill-pointer (cp-cmds cp)))))
+
+(defun %parse-label-def (cp)
+  "Read the name of a `:' label of the script of CP, and define it as the next
+command."
+  (let ((name (sr-read-label-arg (cp-sr cp))))
+    (when (zerop (length name))
+      (%sr-error (cp-sr cp) "\":\" lacks a label"))
+    (setf (gethash name (cp-labels cp)) (fill-pointer (cp-cmds cp)))))
+
+(defun %parse-branch (cp op)
+  "Read a `b', `t' or `T' command OP of the script of CP."
+  (let ((sr (cp-sr cp)))
+    (when (and (sr-posix sr) (char= op #\T))
+      (%sr-error sr "`T' is a GNU extension"))
+    (let ((name (sr-read-label-arg sr)))
+      (%cp-push cp op :arg name :label name))))
+
+(defun %parse-simple (cp op)
+  "Read a command OP of the script of CP that has no argument."
+  (let ((sr (cp-sr cp)))
+    (when (and (sr-posix sr) (char= op #\z))
+      (%sr-error sr "`z' is a GNU extension"))
+    (sr-end-of-command sr)
+    (%cp-push cp op)))
+
+(defun %parse-quit (cp op)
+  "Read a `q' or `Q' command OP of the script of CP, with its exit code."
+  (let ((sr (cp-sr cp)))
+    (when (and (sr-posix sr) (char= op #\Q))
+      (%sr-error sr "`Q' is a GNU extension"))
+    (sr-skip-hspaces sr)
+    (let ((code (or (sr-read-uint sr) 0)))
+      (when (and (sr-posix sr) (plusp code))
+        (%sr-error sr "exit code on `q' is a GNU extension"))
+      (sr-end-of-command sr)
+      (%cp-push cp op :exit-code code))))
+
+(defun %parse-file-command (cp op)
+  "Read an `r', `R', `w' or `W' command OP of the script of CP, with its file
+name."
+  (let ((sr (cp-sr cp)))
+    (%sr-check-sandbox sr)
+    (when (and (sr-posix sr) (member op '(#\R #\W)))
+      (%sr-error sr "R/W commands are GNU extensions"))
+    (%cp-push cp op :arg (%sr-read-write-file sr))))
+
+(defun %parse-list (cp)
+  "Read an `l' command of the script of CP, with its line length."
+  (let ((sr (cp-sr cp)))
+    (sr-skip-hspaces sr)
+    (let ((width (or (sr-read-uint sr) (cp-line-length cp))))
+      (sr-end-of-command sr)
+      (%cp-push cp #\l :exit-code width))))
+
+(defun %parse-exec (cp)
+  "Read an `e' command of the script of CP, with its shell command."
+  (let ((sr (cp-sr cp)))
+    (when (sr-posix sr)
+      (%sr-error sr "`e' is a GNU extension"))
+    (%sr-check-sandbox sr)
+    (%cp-push cp #\e :arg (sr-read-e-arg sr))))
+
+(defun %parse-version (cp)
+  "Read a `v' command of the script of CP, and signal an error if it needs a
+newer sed than this one.  The command is not kept."
+  (let ((sr (cp-sr cp)))
+    (when (sr-posix sr)
+      (%sr-error sr "`v' is a GNU extension"))
+    (when (or (cp-addr1 cp) (cp-addr2 cp) (cp-negated cp))
+      (%sr-error sr "`v' does not accept addresses"))
+    (sr-skip-hspaces sr)
+    (let ((start (sr-pos sr)))
+      (loop for c = (sr-peek sr)
+            while (and c (not (member c '(#\Newline #\; #\} #\#))))
+            do (incf (sr-pos sr)))
+      (when (%version-greater-p
+             (%parse-version-tuple (subseq (sr-text sr) start (sr-pos sr)))
+             *sed-compat-version*)
+        (%sr-error sr "expected newer version of sed")))))
+
+(defun %parse-command (cp op)
+  "Read the rest of the command OP of the script of CP."
+  (let ((sr (cp-sr cp)))
+    (case op
+      (#\{ (%parse-block-open cp))
+      (#\} (%parse-block-close cp))
+      (#\: (%parse-label-def cp))
+      ((#\b #\t #\T) (%parse-branch cp op))
+      (#\s (vector-push-extend
+            (sr-read-subst-cmd sr (cp-addr1 cp) (cp-addr2 cp) (cp-negated cp)
+                               (cp-quiet-p cp))
+            (cp-cmds cp)))
+      (#\y (vector-push-extend
+            (sr-read-y-cmd sr (cp-addr1 cp) (cp-addr2 cp) (cp-negated cp))
+            (cp-cmds cp)))
+      ((#\d #\D #\p #\P #\= #\n #\N #\h #\H #\g #\G #\x #\z)
+       (%parse-simple cp op))
+      ((#\q #\Q) (%parse-quit cp op))
+      ((#\a #\i #\c) (%cp-push cp op :arg (sr-read-text-arg sr)))
+      ((#\r #\R #\w #\W) (%parse-file-command cp op))
+      (#\l (%parse-list cp))
+      (#\e (%parse-exec cp))
+      (#\F
+       (when (sr-posix sr)
+         (%sr-error sr "`F' is a GNU extension"))
+       (sr-end-of-command sr)
+       (%cp-push cp op))
+      (#\v (%parse-version cp))
+      (t (%sr-error sr (format nil "unknown command: '~c'" op))))))
+
+(defun %parse-script (cp)
+  "Read all the commands of the script of CP."
+  (let ((sr (cp-sr cp)))
+    (loop do (sr-skip-ws-and-semis sr)
+          while (< (sr-pos sr) (sr-len sr))
+          do (%read-addresses cp)
+             (%parse-command cp (or (sr-next sr)
+                                    (%sr-error sr "missing command"))))))
+
+(defun %call-locating-errors (segments sr thunk)
+  "Call THUNK, and give the script errors it signals, and the regexp errors
+as script errors, a location in the SEGMENTS of the script read by SR."
+  (declare (type function thunk))
+  (handler-bind
+      ((sed-script-error
+         (lambda (e)
+           (unless (sed-script-error-location e)
+             (setf (sed-script-error-location e)
+                   (script-location
+                    segments
+                    (if (equal (sed-script-error-message e)
+                               "no previous regular expression")
+                        0
+                        (sr-pos sr)))))))
+       (invalid-regexp
+         (lambda (e)
+           (error 'sed-script-error
+                  :message (%regexp-message (invalid-regexp-message e))
+                  :location (script-location segments (sr-pos sr))))))
+    (funcall thunk)))
+
+(defun %resolve-labels (cmd-vec labels)
+  "Give the `b', `t' and `T' commands in CMD-VEC the index of the command that
+their label names in the hash table LABELS, or the end of the program if
+they have none."
+  (declare (type simple-vector cmd-vec)
+           (type hash-table labels))
+  (loop for cmd across cmd-vec
+        when (member (sed-cmd-op cmd) '(#\b #\t #\T))
+          do (let ((name (sed-cmd-arg cmd)))
+               (setf (sed-cmd-arg cmd)
+                     (if (zerop (length (the string name)))
+                         (length cmd-vec)
+                         (or (gethash name labels)
+                             (error 'sed-script-error
+                                    :message (format nil "can't find label ~
+                                                          for jump to '~a'"
+                                                     name)
+                                    :status +exit-fatal+)))))))
+
+(defun %finish-program (cp dialect utf8 line-delim)
+  "Make the program of the commands read into CP.  DIALECT, UTF8 and
+LINE-DELIM are those of COMPILE-SED-PROGRAM."
+  (let ((cmd-vec (coerce (cp-cmds cp) 'simple-vector))
+        (sr (cp-sr cp))
+        (labels (cp-labels cp)))
+    (when (cp-blocks cp)
+      (error 'sed-script-error :message "unmatched '{'"
+                               :location "-e expression #1, char 0"))
+    (%resolve-labels cmd-vec labels)
+    (multiple-value-bind (fast-subst fast-kind fast-data)
+        (%analyze-fast-program cmd-vec (cp-quiet-p cp) utf8)
+      (make-sed-program
+       :commands cmd-vec
+       :fast-subst fast-subst
+       :fast-kind fast-kind
+       :fast-data fast-data
+       :quiet-p (and (cp-quiet-p cp) t)
+       :dialect dialect
+       :posix (and (sr-posix sr) t)
+       :utf8 (and utf8 t)
+       :line-delim line-delim
+       :line-length (cp-line-length cp)
+       :labels (loop for name being the hash-keys of labels
+                       using (hash-value index)
+                     collect (cons index name))
+       :need-last-line-p (sr-need-last-line-p sr)))))
+
 (defun compile-sed-program (sources &key (dialect :bre) posix quiet
                                          (line-length 70) (utf8 t)
                                          sandbox (line-delim 10))
-  "Compile SOURCES (string or list of (:expr . str) / (:file . path)) into a SED-PROGRAM."
+  "Compile SOURCES, a string or a list of (:expr . string) and (:file . path),
+into a SED-PROGRAM.  DIALECT is :BRE or :ERE, POSIX turns off the GNU
+extensions, QUIET is the same as -n, LINE-LENGTH is the default of `l', UTF8
+says whether the locale is UTF-8, SANDBOX turns off the commands that touch
+files or run programs, and LINE-DELIM is the byte that ends a line."
   ;; Script parser manipulates dynamic AST/command vectors.
   (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
   (multiple-value-bind (text segments)
       (if (stringp sources)
           (values sources nil)
           (combine-script-sources sources utf8))
-   (let* ((auto-quiet (or quiet
-                         (and (>= (length text) 2)
-                              (char= (char text 0) #\#)
-                              (char= (char text 1) #\n))))
-         (sr (make-script-reader :text (coerce text 'simple-string)
-                                 :len (length text)
-                                 :dialect dialect :posix posix :utf8 utf8
-                                 :sandbox sandbox :line-delim line-delim))
-         (cmds (make-array 16 :adjustable t :fill-pointer 0))
-         (labels (make-hash-table :test 'equal))
-         (blocks nil))
-    (handler-bind
-        ((sed-script-error
-           (lambda (e)
-             (unless (sed-script-error-location e)
-               (setf (sed-script-error-location e)
-                     (script-location
-                      segments
-                      (if (string= (sed-script-error-message e)
-                                   "no previous regular expression")
-                          0
-                          (sr-pos sr)))))))
-         (invalid-regexp
-           (lambda (e)
-             (error 'sed-script-error
-                    :message (%regexp-message (invalid-regexp-message e))
-                    :location (script-location segments (sr-pos sr))))))
-     (loop
-      (sr-skip-ws-and-semis sr)
-      (when (>= (sr-pos sr) (sr-len sr))
-        (return))
-      (let ((addr1 (sr-read-address sr))
-            (addr2 nil)
-            (negated nil))
-        (sr-skip-hspaces sr)
-        (when (and addr1 (eql (sr-peek sr) #\,))
-          (incf (sr-pos sr))
-          (setf addr2 (or (sr-read-addr2 sr)
-                          (progn
-                            (incf (sr-pos sr))
-                            (error 'sed-script-error
-                                   :message "unexpected ','")))))
-        (when (and addr1 (eq (sed-addr-kind addr1) :line) (zerop (sed-addr-n1 addr1)))
-          (when (or posix (null addr2) (not (eq (sed-addr-kind addr2) :regex)))
-            (incf (sr-pos sr))
-            (error 'sed-script-error :message "invalid usage of line address 0")))
-        (sr-skip-hspaces sr)
-        (loop while (eql (sr-peek sr) #\!)
-              do (when negated
-                   (incf (sr-pos sr))
-                   (error 'sed-script-error :message "multiple '!'s"))
-                 (setf negated t)
-                 (incf (sr-pos sr))
-                 (sr-skip-hspaces sr))
-        (let ((op (or (sr-next sr)
-                      (error 'sed-script-error :message "missing command"))))
-          (case op
-            (#\{
-             (let ((idx (vector-push-extend
-                         (make-sed-cmd :addr1 addr1 :addr2 addr2 :negated negated
-                                       :op #\{ :arg 0)
-                         cmds)))
-               (push idx blocks)))
-            (#\}
-             (unless blocks
-               (error 'sed-script-error :message "unexpected '}'"))
-             (sr-end-of-command sr)
-             (let ((open-idx (pop blocks)))
-               (setf (sed-cmd-arg (aref cmds open-idx)) (fill-pointer cmds))))
-            (#\:
-             (let ((name (sr-read-label-arg sr)))
-               (when (zerop (length name))
-                 (error 'sed-script-error :message "\":\" lacks a label"))
-               (setf (gethash name labels) (fill-pointer cmds))))
-            ((#\b #\t #\T)
-             (when (and posix (char= op #\T))
-               (error 'sed-script-error :message "`T' is a GNU extension"))
-             (let ((name (sr-read-label-arg sr)))
-               (vector-push-extend
-                (make-sed-cmd :addr1 addr1 :addr2 addr2 :negated negated
-                              :op op :arg name :label name)
-                cmds)))
-            (#\s
-             (vector-push-extend
-              (sr-read-subst-cmd sr addr1 addr2 negated auto-quiet)
-              cmds))
-            (#\y
-             (vector-push-extend
-              (sr-read-y-cmd sr addr1 addr2 negated)
-              cmds))
-            ((#\d #\D #\p #\P #\= #\n #\N #\h #\H #\g #\G #\x #\z)
-             (when (and posix (char= op #\z))
-               (error 'sed-script-error :message "`z' is a GNU extension"))
-             (sr-end-of-command sr)
-             (vector-push-extend
-              (make-sed-cmd :addr1 addr1 :addr2 addr2 :negated negated :op op)
-              cmds))
-            ((#\q #\Q)
-             (when (and posix (char= op #\Q))
-               (error 'sed-script-error :message "`Q' is a GNU extension"))
-             (sr-skip-hspaces sr)
-             (let ((code (or (sr-read-uint sr) 0)))
-               (when (and posix (plusp code))
-                 (error 'sed-script-error :message "exit code on `q' is a GNU extension"))
-               (sr-end-of-command sr)
-               (vector-push-extend
-                (make-sed-cmd :addr1 addr1 :addr2 addr2 :negated negated
-                              :op op :exit-code code)
-                cmds)))
-            ((#\a #\i #\c)
-             (let ((txt (sr-read-text-arg sr)))
-               (vector-push-extend
-                (make-sed-cmd :addr1 addr1 :addr2 addr2 :negated negated
-                              :op op :arg txt)
-                cmds)))
-            ((#\r #\R #\w #\W)
-             (when sandbox
-               (error 'sed-script-error :message "e/r/w commands disabled in sandbox mode"))
-             (when (and posix (member op '(#\R #\W)))
-               (error 'sed-script-error :message "R/W commands are GNU extensions"))
-             (sr-skip-hspaces sr)
-             (let ((start (sr-pos sr)))
-               (loop for c = (sr-peek sr)
-                     while (and c (char/= c #\Newline))
-                     do (incf (sr-pos sr)))
-               (let ((fname (string-right-trim '(#\Space #\Tab)
-                                               (subseq (sr-text sr) start (sr-pos sr)))))
-                 (when (zerop (length fname))
-                   (error 'sed-script-error
-                          :message "missing filename in r/R/w/W commands"))
-                 (vector-push-extend
-                  (make-sed-cmd :addr1 addr1 :addr2 addr2 :negated negated
-                                :op op :arg fname)
-                  cmds))))
-            (#\l
-             (sr-skip-hspaces sr)
-             (let ((w (or (sr-read-uint sr) line-length)))
-               (sr-end-of-command sr)
-               (vector-push-extend
-                (make-sed-cmd :addr1 addr1 :addr2 addr2 :negated negated
-                              :op op :exit-code w)
-                cmds)))
-            (#\e
-             (when posix
-               (error 'sed-script-error :message "`e' is a GNU extension"))
-             (when sandbox
-               (error 'sed-script-error :message "e/r/w commands disabled in sandbox mode"))
-             (vector-push-extend
-              (make-sed-cmd :addr1 addr1 :addr2 addr2 :negated negated
-                            :op #\e :arg (sr-read-e-arg sr))
-              cmds))
-            (#\F
-             (when posix
-               (error 'sed-script-error :message "`F' is a GNU extension"))
-             (sr-end-of-command sr)
-             (vector-push-extend
-              (make-sed-cmd :addr1 addr1 :addr2 addr2 :negated negated :op #\F)
-              cmds))
-            (#\v
-             (when posix
-               (error 'sed-script-error :message "`v' is a GNU extension"))
-             (when (or addr1 addr2 negated)
-               (error 'sed-script-error :message "`v' does not accept addresses"))
-             (sr-skip-hspaces sr)
-             (let ((start (sr-pos sr)))
-               (loop for c = (sr-peek sr)
-                     while (and c (not (member c '(#\Newline #\; #\} #\#))))
-                     do (incf (sr-pos sr)))
-               (let ((req (%parse-version-tuple (subseq (sr-text sr) start (sr-pos sr)))))
-                 (when (%version-greater-p req *sed-compat-version*)
-                   (error 'sed-script-error :message "expected newer version of sed")))))
-            (t
-             (error 'sed-script-error
-                    :message (format nil "unknown command: '~c'" op)))))))
-    )
-    (when blocks
-      (error 'sed-script-error :message "unmatched '{'"
-                               :location "-e expression #1, char 0"))
-    (let ((cmd-vec (coerce cmds 'simple-vector)))
-      ;; Resolve branch label targets to instruction indices.
-      (dotimes (i (length cmd-vec))
-        (let ((cmd (svref cmd-vec i)))
-          (when (member (sed-cmd-op cmd) '(#\b #\t #\T))
-            (let ((name (sed-cmd-arg cmd)))
-              (setf (sed-cmd-arg cmd)
-                    (if (zerop (length (the string name)))
-                        (length cmd-vec)
-                        (or (gethash name labels)
-                            (error 'sed-script-error
-                                   :message (format nil "can't find label for jump to '~a'" name)
-                                   :status +exit-fatal+))))))))
-      (multiple-value-bind (fast-subst fast-kind fast-data)
-          (%analyze-fast-program cmd-vec auto-quiet utf8)
-        (make-sed-program
-         :commands cmd-vec
-         :fast-subst fast-subst
-         :fast-kind fast-kind
-         :fast-data fast-data
-         :quiet-p (and auto-quiet t)
-         :dialect dialect
-         :posix (and posix t)
-         :utf8 (and utf8 t)
-         :line-delim line-delim
-         :line-length line-length
-         :labels (loop for name being the hash-keys of labels
-                         using (hash-value index)
-                       collect (cons index name))
-         :need-last-line-p (sr-need-last-line-p sr)))))))
-
+    (let* ((sr (make-script-reader :text (coerce text 'simple-string)
+                                   :len (length text)
+                                   :dialect dialect :posix posix :utf8 utf8
+                                   :sandbox sandbox :line-delim line-delim))
+           (cp (make-script-parse
+                :sr sr
+                :quiet-p (or quiet
+                             (and (>= (length text) 2)
+                                  (char= (char text 0) #\#)
+                                  (char= (char text 1) #\n)))
+                :line-length line-length)))
+      (%call-locating-errors segments sr (lambda () (%parse-script cp)))
+      (%finish-program cp dialect utf8 line-delim))))
 ;;; script.cl ends here
