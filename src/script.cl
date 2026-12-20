@@ -470,100 +470,143 @@ KEEP-ESCAPES, which is for `y///', `\\\\' becomes `\\' and `\\x' becomes `x'."
                  (incf i 2))
                (incf i))))
 
+(defstruct (subst-flags (:conc-name sf-) (:copier nil))
+  "The options after an `s' command."
+  (global-p nil)
+  (print-p nil)
+  (case-fold nil)
+  (multiline nil)
+  (exec-p nil)
+  (nth 1 :type fixnum)
+  (number-p nil)
+  (write-file nil))
+
+(defun %sr-error (sr message &optional (skip 0))
+  "Signal a script error with MESSAGE, after SKIP characters of the script SR."
+  (incf (sr-pos sr) skip)
+  (error 'sed-script-error :message message))
+
+(defun %sr-check-sandbox (sr)
+  "Signal an error if the script SR is read in sandbox mode."
+  (when (sr-sandbox sr)
+    (%sr-error sr "e/r/w commands disabled in sandbox mode")))
+
+(defun %sr-read-write-file (sr)
+  "Read the file name of the `w' option of an `s' command from the script SR,
+which is the rest of the line."
+  (sr-skip-hspaces sr)
+  (let ((start (sr-pos sr)))
+    (loop for c = (sr-peek sr)
+          while (and c (char/= c #\Newline))
+          do (incf (sr-pos sr)))
+    (let ((name (string-right-trim '(#\Space #\Tab)
+                                   (subseq (sr-text sr) start (sr-pos sr)))))
+      (when (zerop (length name))
+        (%sr-error sr "missing filename in r/R/w/W commands"))
+      name)))
+
+(defun %sr-subst-flag (sr flags ch)
+  "Read the option CH of an `s' command from the script SR into FLAGS.  Return
+true if it ends the options."
+  (declare (type subst-flags flags)
+           (type character ch))
+  (let ((posix (sr-posix sr)))
+    (cond
+      ((member ch '(#\Space #\Tab))
+       (incf (sr-pos sr))
+       nil)
+      ((member ch '(#\Newline #\; #\} #\#))
+       t)
+      ((char= ch #\g)
+       (when (sf-global-p flags)
+         (%sr-error sr "multiple 'g' options to 's' command" 1))
+       (setf (sf-global-p flags) t)
+       (incf (sr-pos sr))
+       nil)
+      ((char= ch #\p)
+       (when (sf-print-p flags)
+         (%sr-error sr "multiple 'p' options to 's' command" 1))
+       (setf (sf-print-p flags) t)
+       (incf (sr-pos sr))
+       nil)
+      ((and (member ch '(#\i #\I)) (not posix))
+       (setf (sf-case-fold flags) t)
+       (incf (sr-pos sr))
+       nil)
+      ((and (member ch '(#\m #\M)) (not posix))
+       (setf (sf-multiline flags) t)
+       (incf (sr-pos sr))
+       nil)
+      ((and (char= ch #\e) (not posix))
+       (%sr-check-sandbox sr)
+       (setf (sf-exec-p flags) t)
+       (incf (sr-pos sr))
+       nil)
+      ((char<= #\0 ch #\9)
+       (when (sf-number-p flags)
+         (%sr-error sr "multiple number options to 's' command" 1))
+       (setf (sf-nth flags) (sr-read-uint sr)
+             (sf-number-p flags) t)
+       (when (zerop (sf-nth flags))
+         (%sr-error sr "number option to 's' command may not be zero"))
+       nil)
+      ((char= ch #\w)
+       (%sr-check-sandbox sr)
+       (incf (sr-pos sr))
+       (setf (sf-write-file flags) (%sr-read-write-file sr))
+       t)
+      (t
+       (%sr-error sr "unknown option to 's'" 1)))))
+
+(defun %sr-read-subst-flags (sr)
+  "Read the options after an `s' command from the script SR.  Return them as a
+SUBST-FLAGS."
+  (loop with flags = (make-subst-flags)
+        for ch = (sr-peek sr)
+        while (and ch (not (%sr-subst-flag sr flags ch)))
+        finally (return flags)))
+
+(defun %sr-subst-regex (sr pat flags)
+  "The compiled regexp for the pattern PAT of an `s' command read from the
+script SR, with the options FLAGS.  An empty PAT is the last regexp."
+  (declare (type subst-flags flags)
+           (type string pat))
+  (if (zerop (length pat))
+      (or (sr-last-regex sr)
+          (%sr-error sr "no previous regular expression"))
+      (cached-compile-regexp pat :dialect (sr-dialect sr)
+                                 :case-fold (sf-case-fold flags)
+                                 :posix (sr-posix sr)
+                                 :utf8 (sr-utf8 sr)
+                                 :line-delim (sr-line-delim sr)
+                                 :multiline (sf-multiline flags))))
+
 (defun sr-read-subst-cmd (sr addr1 addr2 negated quiet-p)
+  "Read an `s' command, after the s, from the script SR, and return it as a
+command with the addresses ADDR1 and ADDR2, which is NEGATED if it had a `!'.
+QUIET-P is true if the script is run with -n."
   (let ((delim (or (sr-next sr)
-                   (error 'sed-script-error :message "unterminated 's' command"))))
+                   (%sr-error sr "unterminated 's' command"))))
     (when (member delim '(#\Newline #\\))
-      (error 'sed-script-error :message "delimiter cannot be newline or backslash"))
+      (%sr-error sr "delimiter cannot be newline or backslash"))
     (let* ((pat (sr-read-delimited sr delim))
            (rep (sr-read-delimited sr delim :translate-n nil :brackets nil))
-           (global-p nil)
-           (print-p nil)
-           (case-fold nil)
-           (multiline nil)
-           (exec-p nil)
-           (nth 1)
-           (number-p nil)
-           (write-file nil))
-      (loop
-        (let ((ch (sr-peek sr)))
-          (cond
-            ((null ch) (return))
-            ((member ch '(#\Space #\Tab)) (incf (sr-pos sr)))
-            ((member ch '(#\Newline #\; #\} #\#)) (return))
-            ((char= ch #\g)
-             (when global-p
-               (incf (sr-pos sr))
-               (error 'sed-script-error
-                      :message "multiple 'g' options to 's' command"))
-             (setf global-p t) (incf (sr-pos sr)))
-            ((char= ch #\p)
-             (when print-p
-               (incf (sr-pos sr))
-               (error 'sed-script-error
-                      :message "multiple 'p' options to 's' command"))
-             (setf print-p t) (incf (sr-pos sr)))
-            ((and (member ch '(#\i #\I)) (not (sr-posix sr)))
-             (setf case-fold t) (incf (sr-pos sr)))
-            ((and (member ch '(#\m #\M)) (not (sr-posix sr)))
-             (setf multiline t) (incf (sr-pos sr)))
-            ((and (char= ch #\e) (not (sr-posix sr)))
-             (when (sr-sandbox sr)
-               (error 'sed-script-error :message "e/r/w commands disabled in sandbox mode"))
-             (setf exec-p t) (incf (sr-pos sr)))
-            ((char<= #\0 ch #\9)
-             (when number-p
-               (incf (sr-pos sr))
-               (error 'sed-script-error
-                      :message "multiple number options to 's' command"))
-             (setf nth (sr-read-uint sr)
-                   number-p t)
-             (when (zerop nth)
-               (error 'sed-script-error
-                      :message "number option to 's' command may not be zero")))
-            ((char= ch #\w)
-             (when (sr-sandbox sr)
-               (error 'sed-script-error :message "e/r/w commands disabled in sandbox mode"))
-             (incf (sr-pos sr))
-             (sr-skip-hspaces sr)
-             (let ((start (sr-pos sr)))
-               (loop for c = (sr-peek sr)
-                     while (and c (char/= c #\Newline))
-                     do (incf (sr-pos sr)))
-               (setf write-file (string-right-trim '(#\Space #\Tab)
-                                                   (subseq (sr-text sr) start (sr-pos sr))))
-               (when (zerop (length write-file))
-                 (error 'sed-script-error
-                        :message "missing filename in r/R/w/W commands")))
-             (return))
-            (t
-             (incf (sr-pos sr))
-             (error 'sed-script-error
-                    :message "unknown option to 's'")))))
-      (let ((re (if (zerop (length pat))
-                    (or (sr-last-regex sr)
-                        (error 'sed-script-error :message "no previous regular expression"))
-                    (cached-compile-regexp pat :dialect (sr-dialect sr)
-                                               :case-fold case-fold
-                                               :posix (sr-posix sr)
-                                               :utf8 (sr-utf8 sr)
-                                               :line-delim (sr-line-delim sr)
-                                               :multiline multiline))))
-        (setf (sr-last-regex sr) re)
-        (%check-references rep (re-group-count re))
-        (let ((spec (build-subst-spec re rep
-                                      :global-p global-p
-                                      :quiet-p quiet-p
-                                      :print-p print-p
-                                      :nth nth
-                                      :line-delim (sr-line-delim sr)
-                                      :utf8 (sr-utf8 sr)
-                                      :posix (sr-posix sr)
-                                      :write-file write-file
-                                      :exec-p exec-p)))
-          (make-sed-cmd :addr1 addr1 :addr2 addr2 :negated negated
-                        :op #\s :arg spec))))))
-
+           (flags (%sr-read-subst-flags sr))
+           (re (%sr-subst-regex sr pat flags)))
+      (setf (sr-last-regex sr) re)
+      (%check-references rep (re-group-count re))
+      (make-sed-cmd :addr1 addr1 :addr2 addr2 :negated negated
+                    :op #\s
+                    :arg (build-subst-spec re rep
+                                           :global-p (sf-global-p flags)
+                                           :quiet-p quiet-p
+                                           :print-p (sf-print-p flags)
+                                           :nth (sf-nth flags)
+                                           :line-delim (sr-line-delim sr)
+                                           :utf8 (sr-utf8 sr)
+                                           :posix (sr-posix sr)
+                                           :write-file (sf-write-file flags)
+                                           :exec-p (sf-exec-p flags))))))
 (defun %build-y-spec (src dst)
   (declare (type string src dst)
            (sb-ext:muffle-conditions sb-ext:compiler-note))
