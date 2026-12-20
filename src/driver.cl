@@ -187,6 +187,7 @@ matches, and overwrite directly only on matching equal-length files."
                     (t
                      (sed-patch-in-place-chunk spec sap 0 size)
                      (%write-patched target sap size)))))))))
+
 (defun %regular-file-size (fd)
   "The size of the file open as FD, if it is a regular file with one link, and
 else nil."
@@ -579,91 +580,133 @@ files 1..N-1 stage into per-file memory/unlinked fds flushed in exact file order
             for fd of-type fixnum = (aref stage-fds i)
             when (>= fd 0) do (ignore-errors (%close fd))))))
 
+(declaim (ftype (function (t) (values (integer 1 #.most-positive-fixnum)
+                                      &optional))
+                %env-threads))
 (defun %env-threads (unbuffered)
+  "The number of threads to use: 1 if UNBUFFERED, else what SED_THREADS says,
+or else the number of processors."
   (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
   (if unbuffered
       1
       (let ((raw (sb-ext:posix-getenv "SED_THREADS")))
         (if (and raw (plusp (length raw)))
             (let ((n (ignore-errors (parse-integer raw))))
-              (if (and n (plusp n)) n (ncpus)))
+              (if (and n (plusp n))
+                  (min n most-positive-fixnum)
+                  (ncpus)))
             (ncpus)))))
+
+(defun %compile-cli-program (config utf8)
+  "The program that the scripts of CONFIG make, for text that is UTF-8 if UTF8
+is true.  If a script is wrong, return nil and the exit status, after a
+message."
+  (handler-case
+      (compile-sed-program
+       (%decode-cli-scripts (sed-config-scripts config) utf8)
+       :dialect (if (sed-config-regexp-extended config) :ere :bre)
+       :posix (sed-config-posix config)
+       :quiet (sed-config-quiet config)
+       :line-length (sed-config-line-length config)
+       :utf8 utf8
+       :sandbox (sed-config-sandbox config)
+       :line-delim (if (sed-config-null-data config) 0 10))
+    ((or invalid-regexp sed-script-error) (e)
+      (diag "~a" e)
+      (values nil (if (typep e 'sed-script-error)
+                      (sed-script-error-status e)
+                      +exit-bad-usage+)))))
+
+(defun %run-in-place (program config threads)
+  "Edit the files of CONFIG in place, with THREADS threads.  Return the exit
+status."
+  (declare (type fixnum threads))
+  (let ((suffix (sed-config-in-place-suffix config))
+        (follow (sed-config-follow-symlinks config))
+        (files (sed-config-files config)))
+    (if (and (> (length files) 1) (> threads 1))
+        (%run-in-place-parallel program files suffix follow threads)
+        (loop for path in files
+              for rc of-type fixnum
+                = (%process-in-place-file program path suffix follow threads)
+              unless (zerop rc)
+                do (return rc)
+              finally (return 0)))))
+
+(defun %separate-parallel-p (program files threads unbuffered)
+  "True if the FILES may be run through PROGRAM one in each of THREADS threads,
+as they are kept apart and none is standard input."
+  (declare (type list files)
+           (type fixnum threads))
+  (let ((fkind (sed-program-fast-kind program)))
+    (and (> (length files) 1)
+         (> threads 1)
+         (not unbuffered)
+         (not (member "-" files :test #'equal))
+         (sed-program-independent-p program)
+         (or (null fkind) (>= (length files) threads)))))
+
+(defun %run-stream-files (program config files state threads out-fd
+                          unbuffered)
+  "Run PROGRAM on each of FILES in turn, and return the exit status.  STATE
+carries the cycle over from one file to the next, if it is not nil."
+  (declare (type list files)
+           (type fixnum threads))
+  (unwind-protect
+       (loop with status = 0
+             for tail on files
+             for path = (car tail)
+             for last-p = (or (sed-config-separate config) (null (cdr tail)))
+             for rc of-type fixnum
+               = (%process-stream-file program path out-fd threads
+                                       :state state
+                                       :last-file-p last-p
+                                       :unbuffered unbuffered)
+             do (cond ((= rc +exit-fatal+)
+                       (return rc))
+                      ((not (zerop rc))
+                       (setf status rc)))
+                (when (and state (vm-quit-p state))
+                  (return (vm-exit-code state)))
+             finally (return status))
+    (when (and state (vm-resume-pc state))
+      ;; The inputs after the last cycle gave no line to finish it.
+      (%finish-resumed-cycle program state out-fd))
+    (close-vm-state-files state)))
+
+(defun %run-streams (program config threads out-fd)
+  "Run PROGRAM on the files of CONFIG, or on standard input if it has none."
+  (declare (type fixnum threads))
+  (let* ((files (or (sed-config-files config) (list "-")))
+         (unbuffered (sed-config-unbuffered config))
+         (fkind (sed-program-fast-kind program))
+         (continuous-p (and (not (sed-config-separate config))
+                            (not (member fkind '(:subst :filter :translit)))
+                            (> (length files) 1)))
+         (state (when continuous-p (make-sed-vm-state)))
+         (parallel (when (and (sed-config-separate config)
+                              (%separate-parallel-p program files threads
+                                                    unbuffered))
+                     (%run-separate-parallel program files threads out-fd))))
+    (if (and parallel (not (eq parallel :fallback)))
+        parallel
+        (%run-stream-files program config files state threads out-fd
+                           unbuffered))))
 
 (defun run (config &key (out-fd 1))
   "Execute sed according to CONFIG; returns the exit status."
-  ;; Dispatches CLI configuration to compile/execute sed.
-  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
   (when (and (sed-config-in-place config) (null (sed-config-files config)))
     (diag "no input files")
     (return-from run +exit-fatal+))
-  (let* ((utf8 (utf8-locale-p))
-         (unbuffered (sed-config-unbuffered config))
-         (program
-           (handler-case
-               (compile-sed-program
-                (%decode-cli-scripts (sed-config-scripts config) utf8)
-                :dialect (if (sed-config-regexp-extended config) :ere :bre)
-                :posix (sed-config-posix config)
-                :quiet (sed-config-quiet config)
-                :line-length (sed-config-line-length config)
-                :utf8 utf8
-                :sandbox (sed-config-sandbox config)
-                :line-delim (if (sed-config-null-data config) 0 10))
-             ((or invalid-regexp sed-script-error) (e)
-               (diag "~a" e)
-               (return-from run
-                 (if (typep e 'sed-script-error)
-                     (sed-script-error-status e)
-                     +exit-bad-usage+)))))
-         (threads (%env-threads unbuffered)))
-    (when (sed-config-debug config)
-      (debug-start program out-fd))
-    (if (sed-config-in-place config)
-        (let ((suffix (sed-config-in-place-suffix config))
-              (follow (sed-config-follow-symlinks config))
-              (files (sed-config-files config)))
-          (if (and (> (length files) 1) (> threads 1))
-              (%run-in-place-parallel program files suffix follow threads)
-              (let ((status 0))
-                (dolist (path files status)
-                  (let ((rc (%process-in-place-file program path suffix follow threads)))
-                    (unless (zerop rc)
-                      (return-from run rc)))))))
-        (let* ((files (or (sed-config-files config) (list "-")))
-               (fkind (sed-program-fast-kind program))
-               (separate-p (sed-config-separate config))
-               (multi-continuous (and (not separate-p)
-                                      (not (member fkind '(:subst :filter :translit)))
-                                      (> (length files) 1)))
-               (state (when multi-continuous (make-sed-vm-state)))
-               (status 0))
-          (when (and separate-p
-                     (> (length files) 1)
-                     (> threads 1)
-                     (not unbuffered)
-                     (not (find "-" files :test #'string=))
-                     (sed-program-independent-p program)
-                     (or (null fkind) (>= (length files) threads)))
-            (let ((res (%run-separate-parallel program files threads out-fd)))
-              (unless (eq res :fallback)
-                (return-from run res))))
-          (unwind-protect
-               (loop for tail on files
-                     for path = (car tail)
-                     for last-p = (or (sed-config-separate config) (null (cdr tail)))
-                     do (let ((rc (%process-stream-file program path out-fd threads
-                                                        :state state
-                                                        :last-file-p last-p
-                                                        :unbuffered unbuffered)))
-                          (cond
-                            ((= rc +exit-fatal+) (return-from run rc))
-                            ((not (zerop rc)) (setf status rc)))
-                          (when (and state (vm-quit-p state))
-                            (return-from run (vm-exit-code state)))))
-            (when (and state (vm-resume-pc state))
-              ;; The inputs after the last cycle gave no line to finish it.
-              (%finish-resumed-cycle program state out-fd))
-            (close-vm-state-files state))
-          status))))
+  (let ((utf8 (utf8-locale-p)))
+    (multiple-value-bind (program status) (%compile-cli-program config utf8)
+      (if (null program)
+          status
+          (let ((threads (%env-threads (sed-config-unbuffered config))))
+            (when (sed-config-debug config)
+              (debug-start program out-fd))
+            (if (sed-config-in-place config)
+                (%run-in-place program config threads)
+                (%run-streams program config threads out-fd)))))))
 
 ;;; driver.cl ends here
