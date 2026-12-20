@@ -177,6 +177,191 @@ in small pieces.  Return the exit status, and after a failure the kind of it,
               (return (values 0 nil nil)))
              ((/= (errno) sb-posix:eintr)
               (return (values +exit-fatal+ :read (errno)))))))
+(declaim (inline %kernel-status))
+(defun %kernel-status (werr)
+  "The values of DISPATCH-PROGRAM for a kernel that ended with the write error
+WERR, which is nil if it wrote it all."
+  (values (if werr +exit-fatal+ 0) werr nil))
+
+(declaim (inline %dispatch-parallel))
+(defun %dispatch-parallel (fkind program sap len out-fd threads release-mmap-p)
+  "Run the kernel FKIND, :SUBST, :FILTER or :TRANSLIT, of PROGRAM on
+SAP[0..LEN).  The other arguments are those of DISPATCH-PROGRAM."
+  (declare (type sed-program program)
+           (type sb-sys:system-area-pointer sap)
+           (type fixnum len out-fd threads)
+           ;; the SAP is boxed to call the kernels
+           (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (let ((fdata (sed-program-fast-data program)))
+    (%kernel-status
+     (ecase fkind
+       (:subst
+        (sed-subst-sap-parallel (the subst-spec fdata) sap len out-fd
+                                :threads threads
+                                :release-mmap-p release-mmap-p))
+       (:filter
+        (sed-filter-sap-parallel (getf fdata :regexp)
+                                 (getf fdata :keep-matching-p)
+                                 sap len out-fd
+                                 :threads threads
+                                 :release-mmap-p release-mmap-p))
+       (:translit
+        (sed-translit-sap-parallel sap len (sed-program-line-delim program)
+                                   (yspec-lut fdata)
+                                   (yspec-contiguous-p fdata)
+                                   (yspec-range-lo fdata)
+                                   (yspec-range-hi fdata)
+                                   (yspec-range-delta fdata)
+                                   out-fd
+                                   :threads threads
+                                   :release-mmap-p release-mmap-p))))))
+
+(declaim (inline %dispatch-lines))
+(defun %dispatch-lines (fkind program sap len out-fd threads release-mmap-p
+                        in-fd last-file-p)
+  "Run the kernel FKIND, one of those that pick lines by their number, of
+PROGRAM on SAP[0..LEN).  The other arguments are those of DISPATCH-PROGRAM."
+  (declare (type sed-program program)
+           (type sb-sys:system-area-pointer sap)
+           (type fixnum len out-fd threads)
+           ;; the SAP is boxed to call the kernels
+           (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (let ((fdata (sed-program-fast-data program))
+        (delim (sed-program-line-delim program)))
+    (%kernel-status
+     (ecase fkind
+       (:head
+        (sed-head-sap sap len delim (car fdata) (cdr fdata) out-fd
+                      :threads threads
+                      :release-mmap-p release-mmap-p
+                      :in-fd in-fd))
+       (:tail
+        (sed-tail-sap sap len delim out-fd))
+       (:head-tail
+        (or (sed-head-sap sap len delim 1 1 out-fd
+                          :threads threads
+                          :release-mmap-p release-mmap-p)
+            (sed-tail-sap sap len delim out-fd)))
+       (:trim-lines
+        (destructuring-bind (skip-head . drop-tail-p) fdata
+          (sed-trim-lines-sap sap len delim skip-head drop-tail-p out-fd
+                              :threads threads
+                              :release-mmap-p release-mmap-p
+                              :in-fd in-fd)))
+       (:not-last-subst
+        (sed-not-last-subst-sap fdata sap len out-fd
+                                :threads threads
+                                :last-file-p last-file-p
+                                :release-mmap-p release-mmap-p))))))
+
+(declaim (inline %dispatch-quit))
+(defun %dispatch-quit (fkind program sap len out-fd threads release-mmap-p
+                       in-fd)
+  "Run the kernel FKIND, :QUIT-LINE or :QUIT-REGEX, of PROGRAM on SAP[0..LEN).
+The other arguments are those of DISPATCH-PROGRAM."
+  (declare (type sed-program program)
+           (type sb-sys:system-area-pointer sap)
+           (type fixnum len out-fd threads)
+           ;; the SAP is boxed to call the kernels
+           (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (let ((fdata (sed-program-fast-data program))
+        (delim (sed-program-line-delim program)))
+    (ecase fkind
+      (:quit-line
+       (destructuring-bind (limit before-p exit-code) fdata
+         (let* ((werr (unless (or (sed-program-quiet-p program) (<= limit 0))
+                        (sed-head-sap sap len delim 1 limit out-fd
+                                      :threads threads
+                                      :release-mmap-p release-mmap-p
+                                      :in-fd in-fd)))
+                (hit-p (cond (werr nil)
+                             ((zerop exit-code) t)
+                             (t
+                              (let ((ln (if before-p (1+ limit) limit)))
+                                (< (sed-resolve-line-bounds-sap
+                                    sap len delim ln ln
+                                    :threads threads
+                                    :release-mmap-p release-mmap-p)
+                                   len))))))
+           (values (if werr +exit-fatal+ (if hit-p exit-code 0))
+                   werr hit-p))))
+      (:quit-regex
+       (destructuring-bind (re before-p exit-code) fdata
+         (multiple-value-bind (werr matched-p)
+             (sed-quit-regex-sap re sap len out-fd
+                                 :threads threads
+                                 :quiet-p (sed-program-quiet-p program)
+                                 :quit-before-p before-p
+                                 :release-mmap-p release-mmap-p)
+           (values (if werr +exit-fatal+ (if matched-p exit-code 0))
+                   werr matched-p)))))))
+
+(declaim (inline %dispatch-step))
+(defun %dispatch-step (fkind program sap len out-fd threads release-mmap-p
+                       filename)
+  "Run the kernel FKIND, :STEP-PRINT or :STEP-FILENAME, of PROGRAM on
+SAP[0..LEN).  The other arguments are those of DISPATCH-PROGRAM."
+  (declare (type sed-program program)
+           (type sb-sys:system-area-pointer sap)
+           (type fixnum len out-fd threads)
+           ;; the SAP is boxed to call the kernels
+           (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (destructuring-bind (start . step) (sed-program-fast-data program)
+    (%kernel-status
+     (ecase fkind
+       (:step-print
+        (sed-step-sap sap len (sed-program-line-delim program) start step
+                      out-fd
+                      :threads threads
+                      :release-mmap-p release-mmap-p))
+       (:step-filename
+        (sed-step-sap sap len (sed-program-line-delim program) start step
+                      out-fd
+                      :threads threads
+                      :filename-bytes (string-bytes filename)
+                      :quiet-p (sed-program-quiet-p program)
+                      :release-mmap-p release-mmap-p))))))
+
+(declaim (inline %dispatch-range))
+(defun %dispatch-range (fkind program sap len out-fd threads release-mmap-p)
+  "Run the kernel FKIND, one of those for a range of lines or a regexp, of
+PROGRAM on SAP[0..LEN).  The other arguments are those of DISPATCH-PROGRAM."
+  (declare (type sed-program program)
+           (type sb-sys:system-area-pointer sap)
+           (type fixnum len out-fd threads)
+           ;; the SAP is boxed to call the kernels
+           (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (let ((fdata (sed-program-fast-data program)))
+    (%kernel-status
+     (ecase fkind
+       (:range-subst
+        (sed-range-subst-sap (getf fdata :spec) sap len
+                             (getf fdata :start-line)
+                             (getf fdata :end-line)
+                             out-fd
+                             :threads threads
+                             :release-mmap-p release-mmap-p))
+       (:filter-write
+        (destructuring-bind (re neg wpath) fdata
+          (sed-filter-write-sap re neg (sed-program-quiet-p program)
+                                wpath sap len out-fd
+                                :threads threads
+                                :release-mmap-p release-mmap-p)))
+       (:subst-write
+        (sed-subst-write-sap (the subst-spec fdata) sap len out-fd
+                             :threads threads
+                             :release-mmap-p release-mmap-p))
+       (:regex-range-subst
+        (destructuring-bind (re1 re2 neg spec) fdata
+          (sed-regex-range-subst-sap re1 re2 neg spec sap len out-fd
+                                     :threads threads
+                                     :release-mmap-p release-mmap-p)))
+       (:regex-range-filter
+        (destructuring-bind (re1 re2 keep-active) fdata
+          (sed-regex-range-filter-sap re1 re2 keep-active sap len out-fd
+                                      :threads threads
+                                      :release-mmap-p release-mmap-p)))))))
+
 (defun dispatch-program (program sap len out-fd
                         &key (threads (min 8 (ncpus)))
                              state (last-file-p t)
@@ -188,193 +373,42 @@ kernel if the script has one, else INTERPRET-PROGRAM.
 Returns (VALUES EXIT-STATUS WRITE-ERRNO QUIT-P)."
   (declare (type sed-program program)
            (type sb-sys:system-area-pointer sap)
-           (type fixnum len out-fd threads))
-  ;; Dispatches fast-path parallel kernels or general VM.
-  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
-  (let* ((fkind (sed-program-fast-kind program))
-         (fdata (sed-program-fast-data program))
-         (single-stream-p (and (null state) last-file-p)))
-    (case fkind
-      (:subst
-       (let ((werr (sed-subst-sap-parallel (the subst-spec fdata) sap len out-fd
-                                           :threads threads
-                                           :release-mmap-p release-mmap-p)))
-         (values (if werr +exit-fatal+ 0) werr nil)))
-      (:filter
-       (let ((werr (sed-filter-sap-parallel (getf fdata :regexp)
-                                            (getf fdata :keep-matching-p)
-                                            sap len out-fd
-                                            :threads threads
-                                            :release-mmap-p release-mmap-p)))
-         (values (if werr +exit-fatal+ 0) werr nil)))
-      (:translit
-       (let ((werr (sed-translit-sap-parallel sap len
-                                              (sed-program-line-delim program)
-                                              (yspec-lut fdata)
-                                              (yspec-contiguous-p fdata)
-                                              (yspec-range-lo fdata)
-                                              (yspec-range-hi fdata)
-                                              (yspec-range-delta fdata)
-                                              out-fd
-                                              :threads threads
-                                              :release-mmap-p release-mmap-p)))
-         (values (if werr +exit-fatal+ 0) werr nil)))
-      (:head
-       (if single-stream-p
-           (let ((werr (sed-head-sap sap len (sed-program-line-delim program)
-                                     (car fdata) (cdr fdata) out-fd
-                                     :threads threads
-                                     :release-mmap-p release-mmap-p
-                                     :in-fd in-fd)))
-             (values (if werr +exit-fatal+ 0) werr nil))
-           (%execute-general-vm program sap len out-fd state last-file-p
-                                release-mmap-p filename)))
-      (:tail
-       (if single-stream-p
-           (let ((werr (sed-tail-sap sap len (sed-program-line-delim program) out-fd)))
-             (values (if werr +exit-fatal+ 0) werr nil))
-           (%execute-general-vm program sap len out-fd state last-file-p
-                                release-mmap-p filename)))
-      (:head-tail
-       (if single-stream-p
-           (let ((werr (sed-head-sap sap len (sed-program-line-delim program)
-                                     1 1 out-fd
-                                     :threads threads
-                                     :release-mmap-p release-mmap-p)))
-             (unless werr
-               (setf werr (sed-tail-sap sap len (sed-program-line-delim program) out-fd)))
-             (values (if werr +exit-fatal+ 0) werr nil))
-           (%execute-general-vm program sap len out-fd state last-file-p
-                                release-mmap-p filename)))
-      (:trim-lines
-       (if single-stream-p
-           (destructuring-bind (skip-head . drop-tail-p) fdata
-             (let ((werr (sed-trim-lines-sap sap len (sed-program-line-delim program)
-                                             skip-head drop-tail-p out-fd
-                                             :threads threads
-                                             :release-mmap-p release-mmap-p
-                                             :in-fd in-fd)))
-               (values (if werr +exit-fatal+ 0) werr nil)))
-           (%execute-general-vm program sap len out-fd state last-file-p
-                                release-mmap-p filename)))
-      (:not-last-subst
-       (if single-stream-p
-           (let ((werr (sed-not-last-subst-sap fdata sap len out-fd
-                                               :threads threads
-                                               :last-file-p last-file-p
-                                               :release-mmap-p release-mmap-p)))
-             (values (if werr +exit-fatal+ 0) werr nil))
-           (%execute-general-vm program sap len out-fd state last-file-p
-                                release-mmap-p filename)))
-      (:quit-line
-       (if single-stream-p
-           (destructuring-bind (limit before-p exit-code) fdata
-             (let* ((delim (sed-program-line-delim program))
-                    (werr (unless (or (sed-program-quiet-p program) (<= limit 0))
-                            (sed-head-sap sap len delim 1 limit out-fd
-                                          :threads threads
-                                          :release-mmap-p release-mmap-p
-                                          :in-fd in-fd)))
-                    (hit-p (cond
-                             (werr nil)
-                             ((zerop exit-code) t)
-                             (t
-                              (let ((ln (if before-p (1+ limit) limit)))
-                                (< (sed-resolve-line-bounds-sap
-                                    sap len delim ln ln
-                                    :threads threads
-                                    :release-mmap-p release-mmap-p)
-                                   len))))))
-               (values (if werr +exit-fatal+ (if hit-p exit-code 0))
-                       werr hit-p)))
-           (%execute-general-vm program sap len out-fd state last-file-p
-                                release-mmap-p filename)))
-      (:quit-regex
-       (if single-stream-p
-           (destructuring-bind (re before-p exit-code) fdata
-             (multiple-value-bind (werr matched-p)
-                 (sed-quit-regex-sap re sap len out-fd
-                                     :threads threads
-                                     :quiet-p (sed-program-quiet-p program)
-                                     :quit-before-p before-p
-                                     :release-mmap-p release-mmap-p)
-               (values (if werr +exit-fatal+ (if matched-p exit-code 0))
-                       werr matched-p)))
-           (%execute-general-vm program sap len out-fd state last-file-p
-                                release-mmap-p filename)))
-      (:step-print
-       (if single-stream-p
-           (destructuring-bind (start . step) fdata
-             (let ((werr (sed-step-sap sap len (sed-program-line-delim program)
-                                       start step out-fd
-                                       :threads threads
-                                       :release-mmap-p release-mmap-p)))
-               (values (if werr +exit-fatal+ 0) werr nil)))
-           (%execute-general-vm program sap len out-fd state last-file-p
-                                release-mmap-p filename)))
-      (:step-filename
-       (if single-stream-p
-           (destructuring-bind (start . step) fdata
-             (let ((werr (sed-step-sap sap len (sed-program-line-delim program)
-                                       start step out-fd
-                                       :threads threads
-                                       :filename-bytes (string-bytes filename)
-                                       :quiet-p (sed-program-quiet-p program)
-                                       :release-mmap-p release-mmap-p)))
-               (values (if werr +exit-fatal+ 0) werr nil)))
-           (%execute-general-vm program sap len out-fd state last-file-p
-                                release-mmap-p filename)))
-      (:range-subst
-       (if single-stream-p
-           (let ((werr (sed-range-subst-sap (getf fdata :spec) sap len
-                                            (getf fdata :start-line)
-                                            (getf fdata :end-line)
-                                            out-fd
-                                            :threads threads
-                                            :release-mmap-p release-mmap-p)))
-             (values (if werr +exit-fatal+ 0) werr nil))
-           (%execute-general-vm program sap len out-fd state last-file-p
-                                release-mmap-p filename)))
-      (:filter-write
-       (if single-stream-p
-           (destructuring-bind (re neg wpath) fdata
-             (let ((werr (sed-filter-write-sap re neg (sed-program-quiet-p program)
-                                               wpath sap len out-fd
-                                               :threads threads
-                                               :release-mmap-p release-mmap-p)))
-               (values (if werr +exit-fatal+ 0) werr nil)))
-           (%execute-general-vm program sap len out-fd state last-file-p
-                                release-mmap-p filename)))
-      (:subst-write
-       (if single-stream-p
-           (let ((werr (sed-subst-write-sap (the subst-spec fdata) sap len out-fd
-                                            :threads threads
-                                            :release-mmap-p release-mmap-p)))
-             (values (if werr +exit-fatal+ 0) werr nil))
-           (%execute-general-vm program sap len out-fd state last-file-p
-                                release-mmap-p filename)))
-      (:regex-range-subst
-       (if single-stream-p
-           (destructuring-bind (re1 re2 neg spec) fdata
-             (let ((werr (sed-regex-range-subst-sap re1 re2 neg spec sap len out-fd
-                                                    :threads threads
-                                                    :release-mmap-p release-mmap-p)))
-               (values (if werr +exit-fatal+ 0) werr nil)))
-           (%execute-general-vm program sap len out-fd state last-file-p
-                                release-mmap-p filename)))
-      (:regex-range-filter
-       (if single-stream-p
-           (destructuring-bind (re1 re2 keep-active) fdata
-             (let ((werr (sed-regex-range-filter-sap re1 re2 keep-active sap len out-fd
-                                                     :threads threads
-                                                     :release-mmap-p release-mmap-p)))
-               (values (if werr +exit-fatal+ 0) werr nil)))
-           (%execute-general-vm program sap len out-fd state last-file-p
-                                release-mmap-p filename)))
-      (t
-       (%execute-general-vm program sap len out-fd state last-file-p
-                            release-mmap-p filename)))))
-
+           (type fixnum len out-fd threads)
+           ;; the SAP is boxed to call the kernels
+           (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (let ((fkind (sed-program-fast-kind program))
+        (single-stream-p (and (null state) last-file-p)))
+    (flet ((general ()
+             (%execute-general-vm program sap len out-fd state last-file-p
+                                  release-mmap-p filename)))
+      (declare (inline general))
+      (case fkind
+        ((:subst :filter :translit)
+         (%dispatch-parallel fkind program sap len out-fd threads
+                             release-mmap-p))
+        ((:head :tail :head-tail :trim-lines :not-last-subst)
+         (if single-stream-p
+             (%dispatch-lines fkind program sap len out-fd threads
+                              release-mmap-p in-fd last-file-p)
+             (general)))
+        ((:quit-line :quit-regex)
+         (if single-stream-p
+             (%dispatch-quit fkind program sap len out-fd threads
+                             release-mmap-p in-fd)
+             (general)))
+        ((:step-print :step-filename)
+         (if single-stream-p
+             (%dispatch-step fkind program sap len out-fd threads
+                             release-mmap-p filename)
+             (general)))
+        ((:range-subst :filter-write :subst-write :regex-range-subst
+          :regex-range-filter)
+         (if single-stream-p
+             (%dispatch-range fkind program sap len out-fd threads
+                              release-mmap-p)
+             (general)))
+        (t
+         (general))))))
 (defun %execute-general-vm (program sap len out-fd state last-file-p
                             &optional release-mmap-p (filename "-"))
   (declare (type sed-program program)
