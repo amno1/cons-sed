@@ -2633,90 +2633,132 @@ and streams the untouched last line when LAST-FILE-P is true."
     (when (< split len)
       (%write-sap-streaming out-fd sap split len :release-mmap-p release-mmap-p))))
 
+(defstruct (quit-scan (:conc-name qs-) (:copier nil)
+                      (:constructor make-quit-scan
+                          (regexp sap delim chunks hit-starts hit-ends
+                           first-box)))
+  "The state of the parallel search for the first line that a regexp matches,
+in the CHUNKS of the memory at SAP: the line that matched in each chunk, as
+start and end offsets in HIT-STARTS and HIT-ENDS, and in FIRST-BOX the lowest
+chunk with a hit so far, which later chunks need not scan."
+  (regexp nil :type compiled-regexp)
+  (sap nil :type sb-sys:system-area-pointer)
+  (delim 10 :type (unsigned-byte 8))
+  (chunks #() :type simple-vector)
+  (hit-starts nil :type fixnum-vector)
+  (hit-ends nil :type fixnum-vector)
+  (first-box nil :type simple-vector))
+
+(declaim (inline %qs-first-hit-chunk))
+(defun %qs-first-hit-chunk (qs)
+  "The lowest chunk of the quit scan QS with a hit so far."
+  (declare (type quit-scan qs))
+  (the fixnum (svref (qs-first-box qs) 0)))
+
+(defun %qs-note-hit (qs idx line-start line-end)
+  "Note that the chunk IDX of the quit scan QS has a match in the line from
+LINE-START to LINE-END, and make it the first hit chunk if it is the lowest."
+  (declare (type quit-scan qs)
+           (type fixnum idx line-start line-end))
+  (setf (aref (qs-hit-starts qs) idx) line-start
+        (aref (qs-hit-ends qs) idx) line-end)
+  (loop with box = (qs-first-box qs)
+        for old of-type fixnum = (%qs-first-hit-chunk qs)
+        while (< idx old)
+        until (eq old (sb-ext:cas (svref box 0) old idx))))
+
+(defun %qs-scan-chunk (qs idx regs)
+  "Look in the chunk IDX of the quit scan QS for the first line that its regexp
+matches, until a lower chunk has one.  REGS holds the match."
+  (declare (type quit-scan qs)
+           (type fixnum idx)
+           (type fixnum-vector regs))
+  (loop with regexp = (qs-regexp qs)
+        with sap = (qs-sap qs)
+        with delim = (qs-delim qs)
+        with range = (svref (qs-chunks qs) idx)
+        with cstart of-type fixnum = (the fixnum (car range))
+        with cend of-type fixnum = (the fixnum (cdr range))
+        with pos of-type fixnum = cstart
+        while (and (< pos cend) (< idx (%qs-first-hit-chunk qs)))
+        for cand of-type fixnum =
+          (prefilter-candidate-sap regexp sap pos cend cstart cend cend)
+        do (when (< cand 0) (return))
+           (multiple-value-bind (line-start text-end line-end)
+               (%line-bounds sap cstart cand cand cend delim)
+             (declare (type fixnum line-start text-end line-end))
+             (let ((m (if (<= cand text-end)
+                          (%match-in-sap-raw regexp sap cand line-start
+                                             text-end text-end regs)
+                          -1)))
+               (declare (type fixnum m))
+               (when (>= m 0)
+                 (%qs-note-hit qs idx line-start line-end)
+                 (return))
+               ;; No match: go on after the failed position.
+               (let ((fail-at (if (<= m -3) (- -3 m) cand)))
+                 (declare (type fixnum fail-at))
+                 (setf pos (if (>= fail-at text-end)
+                               line-end
+                               (1+ fail-at))))))))
+
+(defun %qs-scan-serial (qs)
+  "Scan the chunks of the quit scan QS in order, in this thread."
+  (declare (type quit-scan qs))
+  (let ((regs (make-regexp-registers (qs-regexp qs))))
+    (dotimes (i (length (qs-chunks qs)))
+      (when (< i (%qs-first-hit-chunk qs))
+        (%qs-scan-chunk qs i regs)))))
+
+(defun %qs-scan-parallel (qs workers)
+  "Scan the chunks of the quit scan QS with WORKERS threads."
+  (declare (type quit-scan qs)
+           (type fixnum workers))
+  (let ((nchunks (length (qs-chunks qs))))
+    (run-parallel
+     (min nchunks workers)
+     (lambda (tid actual buf-sap)
+       (declare (ignore buf-sap))
+       (loop with regs = (make-regexp-registers (qs-regexp qs))
+             for i of-type fixnum from tid below nchunks by actual
+             while (< i (%qs-first-hit-chunk qs))
+             do (%qs-scan-chunk qs i regs))))))
+
 (defun sed-quit-regex-sap (regexp sap len out-fd
-                           &key (threads (ncpus)) quiet-p quit-before-p release-mmap-p)
-  "Execute `/re/q` (or `/re/Q` when QUIT-BEFORE-P) in parallel.
-Returns (VALUES WRITE-ERRNO MATCHED-P)."
+                           &key (threads (ncpus)) quiet-p quit-before-p
+                                release-mmap-p)
+  "Run `/RE/q', or `/RE/Q' with QUIT-BEFORE-P, on the memory at SAP that is LEN
+bytes long, and write the output to OUT-FD unless QUIET-P.  THREADS search for
+the first matching line in parallel.  Return the errno of a failed write, and
+whether a line matched."
   (declare (type compiled-regexp regexp)
            (type sb-sys:system-area-pointer sap)
-           (type fixnum len out-fd threads)
-           (sb-ext:muffle-conditions sb-ext:compiler-note))
+           (type fixnum len out-fd threads))
   (when (<= len 0)
     (return-from sed-quit-regex-sap (values nil nil)))
-  (let* ((delim (re-line-delim regexp))
-         (workers (max 1 threads))
+  (let* ((workers (max 1 threads))
+         (delim (re-line-delim regexp))
          (chunks (compute-line-chunks sap len workers delim))
          (nchunks (length chunks))
-         ;; The line that matched in each chunk, as start and end offsets.
-         (hit-starts (make-array nchunks :element-type 'fixnum :initial-element -1))
-         (hit-ends   (make-array nchunks :element-type 'fixnum :initial-element -1))
-         ;; The lowest chunk with a hit so far; later chunks need no scan.
-         (first-box  (make-array 1 :initial-element nchunks)))
-    (declare (type (unsigned-byte 8) delim)
-             (type simple-vector chunks first-box)
-             (type fixnum-vector hit-starts hit-ends))
-    (labels ((first-hit-chunk ()
-               (the fixnum (svref first-box 0)))
-             (note-hit (idx line-start line-end)
-               (declare (type fixnum idx line-start line-end))
-               (setf (aref hit-starts idx) line-start
-                     (aref hit-ends idx) line-end)
-               (loop for old of-type fixnum = (first-hit-chunk)
-                     while (< idx old)
-                     until (= old (sb-ext:cas (svref first-box 0) old idx))))
-             (scan-chunk (idx regs)
-               (declare (type fixnum idx) (type fixnum-vector regs))
-               (loop with range = (svref chunks idx)
-                     with cstart of-type fixnum = (the fixnum (car range))
-                     with cend of-type fixnum = (the fixnum (cdr range))
-                     with pos of-type fixnum = cstart
-                     while (and (< pos cend) (< idx (first-hit-chunk)))
-                     for cand of-type fixnum =
-                       (prefilter-candidate-sap regexp sap pos cend cstart cend cend)
-                     do (when (< cand 0) (return))
-                        (multiple-value-bind (line-start text-end line-end)
-                            (%line-bounds sap cstart cand cand cend delim)
-                          (declare (type fixnum line-start text-end line-end))
-                          (let ((m (if (<= cand text-end)
-                                       (%match-in-sap-raw regexp sap cand line-start
-                                                          text-end text-end regs)
-                                       -1)))
-                            (declare (type fixnum m))
-                            (when (>= m 0)
-                              (note-hit idx line-start line-end)
-                              (return))
-                            ;; No match: go on after the failed position.
-                            (let ((fail-at (if (<= m -3) (- -3 m) cand)))
-                              (declare (type fixnum fail-at))
-                              (setf pos (if (>= fail-at text-end)
-                                            line-end
-                                            (1+ fail-at))))))))
-             (scan-serial ()
-               (let ((regs (make-regexp-registers regexp)))
-                 (dotimes (i nchunks)
-                   (when (< i (first-hit-chunk))
-                     (scan-chunk i regs)))))
-             (scan-parallel ()
-               (run-parallel
-                (min nchunks workers)
-                (lambda (tid actual buf-sap)
-                  (declare (ignore buf-sap))
-                  (loop with regs = (make-regexp-registers regexp)
-                        for i of-type fixnum from tid below nchunks by actual
-                        while (< i (first-hit-chunk))
-                        do (scan-chunk i regs)))))
-             (write-prefix (end)
+         (qs (make-quit-scan
+              regexp sap delim chunks
+              (make-array nchunks :element-type 'fixnum :initial-element -1)
+              (make-array nchunks :element-type 'fixnum :initial-element -1)
+              (make-array 1 :initial-element nchunks))))
+    (declare (type fixnum nchunks))
+    (if (or (= nchunks 1) (<= workers 1))
+        (%qs-scan-serial qs)
+        (%qs-scan-parallel qs workers))
+    (let ((best (%qs-first-hit-chunk qs)))
+      (declare (type fixnum best))
+      (flet ((write-prefix (end)
                (%write-sap-streaming out-fd sap 0 end
                                      :release-mmap-p release-mmap-p)))
-      (if (or (= nchunks 1) (<= workers 1))
-          (scan-serial)
-          (scan-parallel))
-      (let ((best (first-hit-chunk)))
-        (declare (type fixnum best))
         (if (< best nchunks)
-            (let ((cut (if quit-before-p
-                           (aref hit-starts best)
-                           (aref hit-ends best))))
+            (let ((cut (aref (if quit-before-p
+                                 (qs-hit-starts qs)
+                                 (qs-hit-ends qs))
+                             best)))
               (declare (type fixnum cut))
               (values (unless (or quiet-p (<= cut 0))
                         (write-prefix cut))
