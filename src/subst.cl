@@ -1191,9 +1191,334 @@ the match for the replacement."
             (slab-set-passthrough slab in-sap chunk-start chunk-end)
             (slab-append-sap slab in-sap cursor chunk-end))))))
 
+(defmacro %chunk-emit-rep (m-start m-end dynamic-rep-p)
+  "Write the replacement for the match M-START..M-END to the slab.  If
+DYNAMIC-REP-P, which is known where the macro is expanded, REP-OPS makes it
+out of the REGISTERS, and otherwise it is REP-BYTES."
+  (if dynamic-rep-p
+      `(progn
+         (setf (aref registers 0) ,m-start
+               (aref registers 1) ,m-end)
+         (emit-replacement slab in-sap rep-ops registers utf8))
+      `(slab-append-u8 slab rep-bytes)))
+
+(defmacro %chunk-find-lit (from limit)
+  "Find the literal of the substitution in the memory from FROM, and before
+LIMIT.  Return where it starts, or a negative number."
+  `(if (= pat-len 1)
+       (let ((b0 (aref literal 0)))
+         (declare (type (unsigned-byte 8) b0))
+         (if (and case-fold (<= 97 b0 122))
+             (simd-find-bytes2-u8-sap-forward in-sap ,from ,limit b0 (- b0 32))
+             (simd-find-u8-sap-forward in-sap ,from ,limit b0)))
+       (simd-find-literal-sap-forward in-sap ,from ,limit literal rare-a rare-b
+                                      case-fold)))
+
+(defmacro %chunk-flush-tail ()
+  "Add what the chunk has left after CURSOR to the slab, or hand the chunk on
+untouched if nothing was replaced."
+  `(if (= cursor chunk-start)
+       (slab-set-passthrough slab in-sap chunk-start chunk-end)
+       (slab-append-sap slab in-sap cursor chunk-end)))
+
+(defmacro %lit-hit-global (dynamic-rep-p)
+  "Replace the literal that the global substitution found at HIT, and go on
+after it, without looking at lines."
+  `(let ((after (+ hit pat-len)))
+     (declare (type fixnum after))
+     (slab-append-sap slab in-sap cursor hit)
+     (%chunk-emit-rep hit after ,dynamic-rep-p)
+     (setf cursor after
+           pos after)))
+
+(defmacro %lit-hit-first (dynamic-rep-p)
+  "Replace the literal that the substitution found at HIT, and go on at the
+next line."
+  `(let* ((after (+ hit pat-len))
+          (nl (simd-find-u8-sap-forward in-sap after chunk-end delim)))
+     (declare (type fixnum after nl))
+     (slab-append-sap slab in-sap cursor hit)
+     (%chunk-emit-rep hit after ,dynamic-rep-p)
+     (setf cursor after)
+     (if (< nl 0)
+         (progn
+           (slab-append-sap slab in-sap cursor chunk-end)
+           (return))
+         (setf pos (1+ nl)))))
+
+(defmacro %lit-hit-quiet (global-p dynamic-rep-p)
+  "Replace the literal that the quiet substitution found at HIT, with every
+other one in the line if GLOBAL-P, and add only the lines that have a match to
+the slab."
+  `(let* ((after (+ hit pat-len))
+          (prev-nl (simd-find-u8-sap-backward in-sap chunk-start hit delim))
+          (line-start (if (< prev-nl 0) chunk-start (1+ prev-nl)))
+          (nl (simd-find-u8-sap-forward in-sap after chunk-end delim))
+          (line-content-end (if (< nl 0) chunk-end nl))
+          (line-end (if (< nl 0) chunk-end (1+ nl))))
+     (declare (type fixnum after prev-nl line-start nl line-content-end
+                    line-end)
+              (ignorable line-content-end))
+     (slab-append-sap slab in-sap line-start hit)
+     (%chunk-emit-rep hit after ,dynamic-rep-p)
+     (setf cursor after)
+     ,@(when global-p
+         `((let ((line-limit (if (= pat-len 1)
+                                 line-content-end
+                                 (- (+ line-content-end 1) pat-len))))
+             (declare (type fixnum line-limit))
+             (loop while (< cursor line-limit)
+                   for next-hit of-type fixnum
+                     = (%chunk-find-lit cursor line-limit)
+                   while (>= next-hit 0)
+                   do (let ((next-after (+ next-hit pat-len)))
+                        (declare (type fixnum next-after))
+                        (slab-append-sap slab in-sap cursor next-hit)
+                        (%chunk-emit-rep next-hit next-after ,dynamic-rep-p)
+                        (setf cursor next-after))))))
+     (slab-append-sap slab in-sap cursor line-end)
+     (setf pos line-end)))
+
+(defmacro %chunk-literal-loop (global-p quiet-p dynamic-rep-p)
+  "The substitution of a literal over the chunk, for the flags that are known
+where the macro is expanded: GLOBAL-P, QUIET-P and DYNAMIC-REP-P."
+  `(let ((pos chunk-start)
+         (cursor chunk-start)
+         (lit-limit (if (= pat-len 1)
+                        chunk-end
+                        (- (+ chunk-end 1) pat-len))))
+     (declare (type fixnum pos cursor lit-limit)
+              (ignorable cursor))
+     (loop
+       (let ((hit (if (< pos lit-limit) (%chunk-find-lit pos lit-limit) -1)))
+         (declare (type fixnum hit))
+         (when (< hit 0)
+           ,@(unless quiet-p
+               `((%chunk-flush-tail)))
+           (return))
+         ,(cond
+            ((and global-p (not quiet-p))
+             `(%lit-hit-global ,dynamic-rep-p))
+            ((and (not global-p) (not quiet-p))
+             `(%lit-hit-first ,dynamic-rep-p))
+            (t
+             `(%lit-hit-quiet ,global-p ,dynamic-rep-p)))))))
+
+(defmacro %rx-finish (quiet-p)
+  "At the end of the chunk, add the line that had a match to the slab if the
+substitution is QUIET-P, and otherwise what is left of the chunk."
+  (if quiet-p
+      `(when line-hit-p
+         (slab-append-sap slab in-sap cursor line-end)
+         (setf line-hit-p nil))
+      `(%chunk-flush-tail)))
+
+(defmacro %rx-frame-line (quiet-p)
+  "Find the line around the candidate CAND when it is in a new line, and close
+the line before if the substitution is QUIET-P."
+  `(when (or (< line-end 0)
+             (and (>= cand line-end) (< line-end chunk-end)))
+     ,@(when quiet-p
+         `((when line-hit-p
+             (slab-append-sap slab in-sap cursor line-end)
+             (setf line-hit-p nil))))
+     (if (< line-end 0)
+         (let* ((prev-nl (simd-find-u8-sap-backward
+                          in-sap chunk-start cand delim))
+                (nl (simd-find-u8-sap-forward in-sap cand chunk-end delim)))
+           (declare (type fixnum prev-nl nl))
+           (setf line-start (if (< prev-nl 0) chunk-start (1+ prev-nl))
+                 line-content-end (if (< nl 0) chunk-end nl)
+                 line-end (if (< nl 0) chunk-end (1+ nl))
+                 min-next-pos -1))
+         (let* ((next-nl (simd-find-u8-sap-forward
+                          in-sap line-end chunk-end delim))
+                (next-cend (if (< next-nl 0) chunk-end next-nl)))
+           (declare (type fixnum next-nl next-cend))
+           (if (<= cand next-cend)
+               (setf line-start line-end
+                     line-content-end next-cend
+                     line-end (if (< next-nl 0) chunk-end (1+ next-nl))
+                     min-next-pos -1)
+               (let* ((prev-nl (simd-find-u8-sap-backward
+                                in-sap (1+ next-nl) cand delim))
+                      (nl (simd-find-u8-sap-forward
+                           in-sap cand chunk-end delim)))
+                 (declare (type fixnum prev-nl nl))
+                 (setf line-start (if (< prev-nl 0)
+                                      (1+ next-nl)
+                                      (1+ prev-nl))
+                       line-content-end (if (< nl 0) chunk-end nl)
+                       line-end (if (< nl 0) chunk-end (1+ nl))
+                       min-next-pos -1)))))))
+
+(defmacro %rx-skip-candidate (quiet-p)
+  "Go on after a candidate that does not match: from where the match said to,
+at the next line, or leave the loop at the end of the chunk."
+  `(let ((next-try (if (<= m-end -3)
+                       (- -2 m-end)
+                       (%next-start nil in-sap utf8 cand line-content-end))))
+     (declare (type fixnum next-try))
+     (if (<= next-try line-content-end)
+         (setf pos next-try)
+         (if (< line-end chunk-end)
+             (setf pos line-end)
+             (progn
+               (%rx-finish ,quiet-p)
+               (return))))))
+
+(defmacro %rx-after-global-match (quiet-p)
+  "Go on after the match that ended at M-END in a global substitution: past
+the character that an empty match is in front of, and otherwise at M-END."
+  `(if (= m-end cand)
+       (if (< m-end line-content-end)
+           (let ((next-p (if (and utf8
+                                  (>= (sb-sys:sap-ref-8 in-sap m-end) 128))
+                             (nth-value 1 (utf8-decode-sap
+                                           in-sap m-end line-content-end))
+                             (1+ m-end))))
+             (declare (type fixnum next-p))
+             (slab-append-sap slab in-sap m-end next-p)
+             (setf cursor next-p
+                   pos next-p))
+           (if (< line-end chunk-end)
+               (setf pos line-end)
+               (progn
+                 (%rx-finish ,quiet-p)
+                 (return))))
+       (setf min-next-pos m-end
+             pos m-end)))
+
+(defmacro %rx-after-first-match (quiet-p)
+  "Go on at the next line after the match of a substitution that does only
+the first match in a line."
+  `(progn
+     ,@(when quiet-p
+         `((slab-append-sap slab in-sap cursor line-end)
+           (setf line-hit-p nil)))
+     (if (< line-end chunk-end)
+         (setf pos line-end)
+         (progn
+           ,(unless quiet-p
+              `(%chunk-flush-tail))
+           (return)))))
+
+(defmacro %rx-replace-match (global-p quiet-p dynamic-rep-p)
+  "Replace the match CAND..M-END, and go on after it."
+  `(progn
+     ,@(when quiet-p
+         `((unless line-hit-p
+             (setf cursor line-start
+                   line-hit-p t))))
+     (slab-append-sap slab in-sap cursor cand)
+     (%chunk-emit-rep cand m-end ,dynamic-rep-p)
+     (setf cursor m-end)
+     ,(if global-p
+          `(%rx-after-global-match ,quiet-p)
+          `(%rx-after-first-match ,quiet-p))))
+
+(defmacro %chunk-regex-loop (global-p quiet-p dynamic-rep-p)
+  "The substitution of a regexp over the chunk, which finds a candidate with
+SIMD, finds its line, and matches the line, for the flags that are known where
+the macro is expanded: GLOBAL-P, QUIET-P and DYNAMIC-REP-P."
+  `(let ((pos chunk-start)
+         (cursor chunk-start)
+         (chunk-limit (if (and (> chunk-end chunk-start)
+                               (/= (sb-sys:sap-ref-8 in-sap (1- chunk-end))
+                                   delim))
+                          (1+ chunk-end)
+                          chunk-end))
+         (line-start -1)
+         (line-content-end -1)
+         (line-end -1)
+         (line-hit-p nil)
+         (min-next-pos -1)
+         (jit-sap (and regexp (re-jit-sap regexp)))
+         (jit-pf-sap (and regexp (re-jit-pf-sap regexp)))
+         (jit-pf-skip (if regexp (re-jit-pf-skip regexp) 0)))
+     (declare (type fixnum pos cursor chunk-limit line-start line-content-end
+                    line-end min-next-pos jit-pf-skip)
+              (type (or null sb-sys:system-area-pointer) jit-sap jit-pf-sap)
+              (type boolean line-hit-p)
+              (ignorable cursor line-hit-p min-next-pos jit-sap jit-pf-sap
+                         jit-pf-skip))
+     (sb-sys:with-pinned-objects (registers)
+       (let ((regs-sap (sb-sys:vector-sap registers)))
+         (declare (ignorable regs-sap))
+         (loop while (< pos chunk-limit)
+               do (let ((cand (prefilter-candidate-sap
+                               regexp in-sap pos chunk-end
+                               chunk-start chunk-end chunk-end)))
+                    (declare (type fixnum cand))
+                    (when (< cand 0)
+                      (%rx-finish ,quiet-p)
+                      (return))
+                    (%rx-frame-line ,quiet-p)
+                    (let ((m-end (if (<= cand line-content-end)
+                                     (%match-cand-in-sap
+                                      regexp jit-sap jit-pf-sap jit-pf-skip
+                                      in-sap cand line-start line-content-end
+                                      registers regs-sap)
+                                     -1)))
+                      (declare (type fixnum m-end))
+                      (cond
+                        ((or (< m-end 0)
+                             (and (= m-end cand) (= cand min-next-pos)))
+                         (%rx-skip-candidate ,quiet-p))
+                        (t
+                         (%rx-replace-match ,global-p ,quiet-p
+                                            ,dynamic-rep-p)))))
+               finally ,(if quiet-p
+                            `(when line-hit-p
+                               (slab-append-sap slab in-sap cursor line-end))
+                            `(%chunk-flush-tail)))))))
+
+(defmacro %chunk-gen-loop (global-p quiet-p regex-p dynamic-rep-p)
+  "The substitution loop for the flags, which are known where the macro is
+expanded."
+  (if regex-p
+      `(%chunk-regex-loop ,global-p ,quiet-p ,dynamic-rep-p)
+      `(%chunk-literal-loop ,global-p ,quiet-p ,dynamic-rep-p)))
+
+(defmacro %chunk-dispatch-table ()
+  "Choose the loop of the 16 for the DISPATCH-MASK of the flags: 8 for global,
+4 for quiet, 2 for regexp and 1 for a replacement that depends on the match."
+  `(case dispatch-mask
+     ,@(loop for mask from 0 to 15
+             collect `(,mask (%chunk-gen-loop ,(/= 0 (logand mask 8))
+                                              ,(/= 0 (logand mask 4))
+                                              ,(/= 0 (logand mask 2))
+                                              ,(/= 0 (logand mask 1)))))))
+
+(declaim (inline %replace-byte-chunk))
+(defun %replace-byte-chunk (in-sap chunk-start chunk-end slab from to
+                            case-fold)
+  "Add the chunk CHUNK-START..CHUNK-END of the memory at IN-SAP to SLAB, with
+the byte TO for every byte FROM, and for the other case of FROM if CASE-FOLD."
+  (declare (type sb-sys:system-area-pointer in-sap)
+           (type fixnum chunk-start chunk-end)
+           (type out-slab slab)
+           (type (unsigned-byte 8) from to)
+           (optimize (speed 3) (safety 0))
+           ;; The SAPs are boxed at the full call to the SIMD kernel.
+           (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (let ((len (- chunk-end chunk-start)))
+    (declare (type fixnum len))
+    (when (plusp len)
+      (let ((old-len (slab-len slab)))
+        (declare (type fixnum old-len))
+        (slab-ensure slab len)
+        (sb-sys:with-pinned-objects ((slab-buf slab))
+          (simd-replace-u8-sap in-sap chunk-start chunk-end
+                               (sb-sys:vector-sap (slab-buf slab)) old-len
+                               from to case-fold))
+        (incf (slab-len slab) len)))))
+
 (defun sed-subst-chunk (spec in-sap chunk-start chunk-end slab registers)
-  "Execute compiled SUBST-SPEC over [CHUNK-START, CHUNK-END) into SLAB.
-CHUNK-START and CHUNK-END must lie on LINE-DELIM boundaries."
+  "Substitute for what SPEC finds in the chunk CHUNK-START..CHUNK-END of the
+memory at IN-SAP, and add the result to SLAB.  The chunk begins and ends at
+the line delimiter.  REGISTERS holds the match for a replacement that has to
+look at it."
   (declare (type subst-spec spec)
            (type sb-sys:system-area-pointer in-sap)
            (type fixnum chunk-start chunk-end)
@@ -1208,14 +1533,17 @@ CHUNK-START and CHUNK-END must lie on LINE-DELIM boundaries."
     (when cr
       (cond
         ((null (cr-utf8-syntax cr))
-         (sed-subst-charset-run-chunk spec cr in-sap chunk-start chunk-end slab registers)
+         (sed-subst-charset-run-chunk spec cr in-sap chunk-start chunk-end slab
+                                      registers)
          (return-from sed-subst-chunk nil))
         ((and (sspec-global-p spec) (not (sspec-quiet-p spec)))
-         (sed-subst-utf8-syntax-chunk spec cr in-sap chunk-start chunk-end slab registers)
+         (sed-subst-utf8-syntax-chunk spec cr in-sap chunk-start chunk-end slab
+                                      registers)
          (return-from sed-subst-chunk nil)))))
   (let ((es (sspec-eol-suffix spec)))
     (when es
-      (sed-subst-eol-suffix-chunk spec es in-sap chunk-start chunk-end slab registers)
+      (sed-subst-eol-suffix-chunk spec es in-sap chunk-start chunk-end slab
+                                  registers)
       (return-from sed-subst-chunk nil)))
   (let ((regexp (sspec-regexp spec))
         (literal (sspec-literal spec))
@@ -1226,288 +1554,24 @@ CHUNK-START and CHUNK-END must lie on LINE-DELIM boundaries."
         (rep-bytes (sspec-rep-bytes spec))
         (rep-ops (sspec-rep-ops spec))
         (delim (sspec-line-delim spec))
-        (utf8 (and (sspec-regexp spec) (re-utf8 (sspec-regexp spec)))))
+        (utf8 (and (sspec-regexp spec) (re-utf8 (sspec-regexp spec))))
+        (dispatch-mask (+ (if (sspec-global-p spec) 8 0)
+                          (if (sspec-quiet-p spec) 4 0)
+                          (if (sspec-regex-p spec) 2 0)
+                          (if (sspec-dynamic-rep-p spec) 1 0))))
     (declare (type ub8-vector literal rep-bytes)
              (type fixnum pat-len rare-a rare-b)
              (type (unsigned-byte 8) delim)
+             (type (mod 16) dispatch-mask)
              (ignorable regexp literal pat-len rare-a rare-b case-fold
                         rep-bytes rep-ops delim utf8))
-    (macrolet
-        ((emit-rep (m-start m-end dynamic-rep-p)
-           (if dynamic-rep-p
-               `(progn
-                  (setf (aref registers 0) ,m-start
-                        (aref registers 1) ,m-end)
-                  (emit-replacement slab in-sap rep-ops registers utf8))
-               `(slab-append-u8 slab rep-bytes)))
-
-         (find-lit (from limit)
-           `(if (= pat-len 1)
-                (let ((b0 (aref literal 0)))
-                  (declare (type (unsigned-byte 8) b0))
-                  (if (and case-fold (<= 97 b0 122))
-                      (simd-find-bytes2-u8-sap-forward
-                       in-sap ,from ,limit b0 (- b0 32))
-                      (simd-find-u8-sap-forward in-sap ,from ,limit b0)))
-                (simd-find-literal-sap-forward in-sap ,from ,limit
-                                               literal rare-a rare-b case-fold)))
-
-         (gen-literal-loop (global-p quiet-p dynamic-rep-p)
-           `(let ((pos chunk-start)
-                  (cursor chunk-start)
-                  (lit-limit (if (= pat-len 1)
-                                 chunk-end
-                                 (- (+ chunk-end 1) pat-len))))
-              (declare (type fixnum pos cursor lit-limit)
-                       (ignorable cursor))
-              (loop
-                (let ((hit (if (< pos lit-limit) (find-lit pos lit-limit) -1)))
-                  (declare (type fixnum hit))
-                  (when (< hit 0)
-                    ,@(unless quiet-p
-                        `((if (= cursor chunk-start)
-                              (slab-set-passthrough slab in-sap chunk-start chunk-end)
-                              (slab-append-sap slab in-sap cursor chunk-end))))
-                    (return))
-                  ,(cond
-                     ;; Fast path: global, default print -> zero line splitting
-                     ((and global-p (not quiet-p))
-                      `(let ((after (+ hit pat-len)))
-                         (declare (type fixnum after))
-                         (slab-append-sap slab in-sap cursor hit)
-                         (emit-rep hit after ,dynamic-rep-p)
-                         (setf cursor after
-                               pos after)))
-                     ;; First-per-line, default print -> skip to next line on hit
-                     ((and (not global-p) (not quiet-p))
-                      `(let* ((after (+ hit pat-len))
-                              (nl (simd-find-u8-sap-forward in-sap after chunk-end delim)))
-                         (declare (type fixnum after nl))
-                         (slab-append-sap slab in-sap cursor hit)
-                         (emit-rep hit after ,dynamic-rep-p)
-                         (setf cursor after)
-                         (if (< nl 0)
-                             (progn
-                               (slab-append-sap slab in-sap cursor chunk-end)
-                               (return))
-                             (setf pos (1+ nl)))))
-                     ;; Quiet (-n + /p) -> frame only matching lines
-                     (t
-                      `(let* ((after (+ hit pat-len))
-                              (prev-nl (simd-find-u8-sap-backward in-sap chunk-start hit delim))
-                              (line-start (if (< prev-nl 0) chunk-start (1+ prev-nl)))
-                              (nl (simd-find-u8-sap-forward in-sap after chunk-end delim))
-                              (line-content-end (if (< nl 0) chunk-end nl))
-                              (line-end (if (< nl 0) chunk-end (1+ nl))))
-                         (declare (type fixnum after prev-nl line-start nl
-                                        line-content-end line-end)
-                                  (ignorable line-content-end))
-                         (slab-append-sap slab in-sap line-start hit)
-                         (emit-rep hit after ,dynamic-rep-p)
-                         (setf cursor after)
-                         ,@(when global-p
-                             `((let ((line-limit (if (= pat-len 1)
-                                                     line-content-end
-                                                     (- (+ line-content-end 1) pat-len))))
-                                 (declare (type fixnum line-limit))
-                                 (loop while (< cursor line-limit)
-                                       for next-hit of-type fixnum = (find-lit cursor line-limit)
-                                       while (>= next-hit 0)
-                                       do (let ((next-after (+ next-hit pat-len)))
-                                            (declare (type fixnum next-after))
-                                            (slab-append-sap slab in-sap cursor next-hit)
-                                            (emit-rep next-hit next-after ,dynamic-rep-p)
-                                            (setf cursor next-after))))))
-                         (slab-append-sap slab in-sap cursor line-end)
-                         (setf pos line-end))))))))
-
-         (gen-regex-loop (global-p quiet-p dynamic-rep-p)
-           `(let ((pos chunk-start)
-                  (cursor chunk-start)
-                  (chunk-limit (if (and (> chunk-end chunk-start)
-                                        (/= (sb-sys:sap-ref-8 in-sap (1- chunk-end)) delim))
-                                   (1+ chunk-end)
-                                   chunk-end))
-                  (line-start -1)
-                  (line-content-end -1)
-                  (line-end -1)
-                  (line-hit-p nil)
-                  (min-next-pos -1)
-                  (jit-sap (and regexp (re-jit-sap regexp)))
-                  (jit-pf-sap (and regexp (re-jit-pf-sap regexp)))
-                  (jit-pf-skip (if regexp (re-jit-pf-skip regexp) 0)))
-              (declare (type fixnum pos cursor chunk-limit line-start line-content-end
-                             line-end min-next-pos jit-pf-skip)
-                       (type (or null sb-sys:system-area-pointer) jit-sap jit-pf-sap)
-                       (type boolean line-hit-p)
-                       (ignorable cursor line-hit-p min-next-pos jit-sap jit-pf-sap jit-pf-skip))
-              (sb-sys:with-pinned-objects (registers)
-                (let ((regs-sap (sb-sys:vector-sap registers)))
-                  (declare (ignorable regs-sap))
-                  (macrolet ((flush-tail ()
-                               '(if (= cursor chunk-start)
-                                    (slab-set-passthrough slab in-sap chunk-start chunk-end)
-                                    (slab-append-sap slab in-sap cursor chunk-end))))
-                    (loop while (< pos chunk-limit)
-                          do (let ((cand (prefilter-candidate-sap
-                                          regexp in-sap pos chunk-end
-                                          chunk-start chunk-end chunk-end)))
-                               (declare (type fixnum cand))
-                               (when (< cand 0)
-                                 ,(if quiet-p
-                                      `(when line-hit-p
-                                         (slab-append-sap slab in-sap cursor line-end)
-                                         (setf line-hit-p nil))
-                                      `(flush-tail))
-                                 (return))
-                               ;; Frame enclosing line only when entering a new line
-                               (when (or (< line-end 0)
-                                         (and (>= cand line-end) (< line-end chunk-end)))
-                                 ,@(when quiet-p
-                                     `((when line-hit-p
-                                         (slab-append-sap slab in-sap cursor line-end)
-                                         (setf line-hit-p nil))))
-                                 (if (< line-end 0)
-                                     (let* ((prev-nl (simd-find-u8-sap-backward
-                                                      in-sap chunk-start cand delim))
-                                            (nl (simd-find-u8-sap-forward
-                                                 in-sap cand chunk-end delim)))
-                                       (declare (type fixnum prev-nl nl))
-                                       (setf line-start (if (< prev-nl 0) chunk-start (1+ prev-nl))
-                                             line-content-end (if (< nl 0) chunk-end nl)
-                                             line-end (if (< nl 0) chunk-end (1+ nl))
-                                             min-next-pos -1))
-                                     (let* ((next-nl (simd-find-u8-sap-forward
-                                                      in-sap line-end chunk-end delim))
-                                            (next-cend (if (< next-nl 0) chunk-end next-nl)))
-                                       (declare (type fixnum next-nl next-cend))
-                                       (if (<= cand next-cend)
-                                           (setf line-start line-end
-                                                 line-content-end next-cend
-                                                 line-end (if (< next-nl 0) chunk-end (1+ next-nl))
-                                                 min-next-pos -1)
-                                           (let* ((prev-nl (simd-find-u8-sap-backward
-                                                            in-sap (1+ next-nl) cand delim))
-                                                  (nl (simd-find-u8-sap-forward
-                                                       in-sap cand chunk-end delim)))
-                                             (declare (type fixnum prev-nl nl))
-                                             (setf line-start (if (< prev-nl 0) (1+ next-nl) (1+ prev-nl))
-                                                   line-content-end (if (< nl 0) chunk-end nl)
-                                                   line-end (if (< nl 0) chunk-end (1+ nl))
-                                                   min-next-pos -1))))))
-                               (let ((m-end (if (<= cand line-content-end)
-                                                (%match-cand-in-sap regexp jit-sap jit-pf-sap jit-pf-skip
-                                                                    in-sap cand line-start
-                                                                    line-content-end
-                                                                    registers regs-sap)
-                                                -1)))
-                             (declare (type fixnum m-end))
-                             (cond
-                               ((or (< m-end 0)
-                                    (and (= m-end cand) (= cand min-next-pos)))
-                                (let ((next-try (if (<= m-end -3)
-                                                    (- -2 m-end)
-                                                    (%next-start
-                                                     nil in-sap utf8 cand
-                                                     line-content-end))))
-                                  (declare (type fixnum next-try))
-                                  (if (<= next-try line-content-end)
-                                      (setf pos next-try)
-                                      (if (< line-end chunk-end)
-                                          (setf pos line-end)
-                                          (progn
-                                            ,(when quiet-p
-                                               `(when line-hit-p
-                                                  (slab-append-sap slab in-sap cursor line-end)
-                                                  (setf line-hit-p nil)))
-                                            ,(unless quiet-p
-                                               `(flush-tail))
-                                            (return))))))
-                               (t
-                                ,@(when quiet-p
-                                    `((unless line-hit-p
-                                        (setf cursor line-start
-                                              line-hit-p t))))
-                                (slab-append-sap slab in-sap cursor cand)
-                                (emit-rep cand m-end ,dynamic-rep-p)
-                                (setf cursor m-end)
-                                ,(if global-p
-                                     `(if (= m-end cand)
-                                          (if (< m-end line-content-end)
-                                              (let ((next-p
-                                                      (if (and utf8
-                                                               (>= (sb-sys:sap-ref-8 in-sap m-end) 128))
-                                                          (nth-value 1 (utf8-decode-sap
-                                                                        in-sap m-end line-content-end))
-                                                          (1+ m-end))))
-                                                (declare (type fixnum next-p))
-                                                (slab-append-sap slab in-sap m-end next-p)
-                                                (setf cursor next-p
-                                                      pos next-p))
-                                              (if (< line-end chunk-end)
-                                                  (setf pos line-end)
-                                                  (progn
-                                                    ,(when quiet-p
-                                                       `(when line-hit-p
-                                                          (slab-append-sap slab in-sap cursor line-end)
-                                                          (setf line-hit-p nil)))
-                                                    ,(unless quiet-p
-                                                       `(flush-tail))
-                                                    (return))))
-                                          (setf min-next-pos m-end
-                                                pos m-end))
-                                     `(progn
-                                        ,@(when quiet-p
-                                            `((slab-append-sap slab in-sap cursor line-end)
-                                              (setf line-hit-p nil)))
-                                        (if (< line-end chunk-end)
-                                            (setf pos line-end)
-                                            (progn
-                                              ,(unless quiet-p
-                                                 `(flush-tail))
-                                              (return)))))))))
-                      finally
-                         ,(if quiet-p
-                              `(when line-hit-p
-                                 (slab-append-sap slab in-sap cursor line-end))
-                              `(flush-tail))))))))
-
-         (genloop (global-p quiet-p regex-p dynamic-rep-p)
-           (if regex-p
-               `(gen-regex-loop ,global-p ,quiet-p ,dynamic-rep-p)
-               `(gen-literal-loop ,global-p ,quiet-p ,dynamic-rep-p)))
-
-         (gen-dispatch-table ()
-           `(case dispatch-mask
-              ,@(loop for mask from 0 to 15
-                      collect `(,mask (genloop ,(/= 0 (logand mask 8))
-                                               ,(/= 0 (logand mask 4))
-                                               ,(/= 0 (logand mask 2))
-                                               ,(/= 0 (logand mask 1))))))))
-
-      (let ((dispatch-mask (+ (if (sspec-global-p spec) 8 0)
-                              (if (sspec-quiet-p spec) 4 0)
-                              (if (sspec-regex-p spec) 2 0)
-                              (if (sspec-dynamic-rep-p spec) 1 0))))
-        (declare (type (mod 16) dispatch-mask))
-        (when (and (= dispatch-mask 8)
-                   (= pat-len 1)
-                   (= (length rep-bytes) 1))
-          (let ((len (- chunk-end chunk-start)))
-            (declare (type fixnum len))
-            (when (plusp len)
-              (let ((old-len (slab-len slab)))
-                (declare (type fixnum old-len))
-                (slab-ensure slab len)
-                (sb-sys:with-pinned-objects ((slab-buf slab))
-                  (simd-replace-u8-sap in-sap chunk-start chunk-end
-                                       (sb-sys:vector-sap (slab-buf slab)) old-len
-                                       (aref literal 0) (aref rep-bytes 0)
-                                       case-fold))
-                (incf (slab-len slab) len))))
-          (return-from sed-subst-chunk nil))
-        (gen-dispatch-table)))))
-
+    (when (and (= dispatch-mask 8)
+               (= pat-len 1)
+               (= (length rep-bytes) 1))
+      (%replace-byte-chunk in-sap chunk-start chunk-end slab
+                           (aref literal 0) (aref rep-bytes 0) case-fold)
+      (return-from sed-subst-chunk nil))
+    (%chunk-dispatch-table)))
 ;;; Refinement 1: zero-allocation check-only pre-pass for -i in-place edits
 
 (declaim (inline %eol-line-matches-p))
