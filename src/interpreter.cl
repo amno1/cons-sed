@@ -157,6 +157,27 @@ END-LINE-VEC hold the state of the ranges of all commands."
           (nth-value 1 (utf8-decode-sap sap pos pat-len))
           (1+ pos))))
 
+(declaim (inline %subst-slab))
+(defun %subst-slab (work-slab pat-len)
+  "The buffer to build a substitution in: WORK-SLAB, emptied, or a new one that
+has room for PAT-LEN bytes."
+  (declare (type fixnum pat-len))
+  (if work-slab
+      (slab-reset work-slab)
+      (make-out-slab :buf (make-array (max 64 pat-len)
+                                      :element-type '(unsigned-byte 8)))))
+
+(declaim (inline %add-substitution))
+(defun %add-substitution (out spec sap cursor hit regs utf8)
+  "Add to OUT the bytes of SAP from CURSOR to the match at HIT, and then what
+SPEC replaces the match with.  REGS holds the registers of the match."
+  (declare (type subst-spec spec)
+           (type sb-sys:system-area-pointer sap))
+  (slab-append-sap out sap cursor hit)
+  (if (sspec-dynamic-rep-p spec)
+      (emit-replacement out sap (sspec-rep-ops spec) regs utf8)
+      (slab-append-u8 out (sspec-rep-bytes spec))))
+
 (defun %apply-subst (spec sap pat-len regs utf8
                      &optional work-slab first-regs)
   "Apply SUBST-SPEC to the bytes SAP[0..PAT-LEN).  Return (VALUES NEW-BUF
@@ -167,59 +188,57 @@ nothing matched."
            (type fixnum pat-len)
            (type fixnum-vector regs)
            (sb-ext:muffle-conditions sb-ext:compiler-note))
-  (let ((re (sspec-regexp spec))
-        (global-p (sspec-global-p spec))
-        (nth (sspec-nth spec))
-        (out (if work-slab
-                 (slab-reset work-slab)
-                 (make-out-slab :buf (make-array (max 64 pat-len)
-                                                 :element-type '(unsigned-byte 8)))))
-        (pos 0)
-        (cursor 0)
-        (occ 0)
-        (matched-p nil)
-        (min-next-pos -1))
-    (loop while (<= pos pat-len)
-          for hit = (search-sap re sap pos pat-len 0 pat-len pat-len regs)
-          do (unless hit (return))
-             (when (and first-regs (< (aref (the fixnum-vector first-regs) 0) 0))
-               (replace (the fixnum-vector first-regs) regs))
-             (let ((m-end (aref regs 1)))
-               (cond
-                 ((and (= m-end hit) (= hit min-next-pos))
-                  (if (< hit pat-len)
-                      (setf pos (%advance-empty-pos sap hit pat-len utf8))
-                      (return)))
-                 (t
-                  (incf occ)
-                  (if (if global-p (>= occ nth) (= occ nth))
-                      (progn
-                        (setf matched-p t)
-                        (slab-append-sap out sap cursor hit)
-                        (if (sspec-dynamic-rep-p spec)
-                            (emit-replacement out sap (sspec-rep-ops spec) regs utf8)
-                            (slab-append-u8 out (sspec-rep-bytes spec)))
-                        (setf cursor m-end)
-                        (unless global-p (return))
-                        (if (= m-end hit)
-                            (if (< m-end pat-len)
-                                (let ((np (%advance-empty-pos sap m-end pat-len utf8)))
-                                  (slab-append-sap out sap m-end np)
-                                  (setf cursor np pos np))
-                                (return))
-                            (setf min-next-pos m-end pos m-end)))
-                      (if (= m-end hit)
-                          (setf min-next-pos hit
-                                pos (if (< hit pat-len)
-                                        (%advance-empty-pos sap hit pat-len utf8)
-                                        (return)))
-                          (setf pos m-end)))))))
-    (when matched-p
-      (slab-append-sap out sap cursor pat-len))
-    (if matched-p
-        (values (slab-buf out) (slab-len out) t)
-        (values nil pat-len nil))))
-
+  (loop with re = (sspec-regexp spec)
+        with global-p = (sspec-global-p spec)
+        with nth = (sspec-nth spec)
+        with out = (%subst-slab work-slab pat-len)
+        with pos = 0
+        with cursor = 0
+        with occ = 0
+        with matched-p = nil
+        with min-next-pos = -1
+        for hit = (and (<= pos pat-len)
+                       (search-sap re sap pos pat-len 0 pat-len pat-len regs))
+        do (unless hit
+             (loop-finish))
+           (when (and first-regs (< (aref (the fixnum-vector first-regs) 0) 0))
+             (replace (the fixnum-vector first-regs) regs))
+           (let ((m-end (aref regs 1)))
+             (cond
+               ((and (= m-end hit) (= hit min-next-pos))
+                (if (< hit pat-len)
+                    (setf pos (%advance-empty-pos sap hit pat-len utf8))
+                    (loop-finish)))
+               ((progn (incf occ)
+                       (if global-p (>= occ nth) (= occ nth)))
+                (setf matched-p t)
+                (%add-substitution out spec sap cursor hit regs utf8)
+                (setf cursor m-end)
+                (unless global-p
+                  (loop-finish))
+                (cond ((/= m-end hit)
+                       (setf min-next-pos m-end
+                             pos m-end))
+                      ((< m-end pat-len)
+                       (let ((np (%advance-empty-pos sap m-end pat-len utf8)))
+                         (slab-append-sap out sap m-end np)
+                         (setf cursor np
+                               pos np)))
+                      (t
+                       (loop-finish))))
+               ((/= m-end hit)
+                (setf pos m-end))
+               ((< hit pat-len)
+                (setf min-next-pos hit
+                      pos (%advance-empty-pos sap hit pat-len utf8)))
+               (t
+                (loop-finish))))
+        finally (return
+                  (cond (matched-p
+                         (slab-append-sap out sap cursor pat-len)
+                         (values (slab-buf out) (slab-len out) t))
+                        (t
+                         (values nil pat-len nil))))))
 (declaim (inline %y-in-place))
 (defun %y-in-place (lut buf len)
   "Replace each byte of BUF[0..LEN) by its entry in the table LUT."
