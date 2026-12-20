@@ -296,107 +296,155 @@ NIL when TEXT has no such escape at POS."
                                64)
                        (+ pos 2))))))))
 
+(defstruct (template-parse (:conc-name tp-) (:copier nil))
+  "What has been read of a replacement template: the TEMPLATE and the options
+UTF8 and POSIX it is read with, the index I of the next character, the
+operations OPS so far in reverse, the bytes LIT of the literal being read in
+reverse, and whether a register or a case escape has been read."
+  (template "" :type simple-string)
+  (utf8 t)
+  (posix nil)
+  (i 0 :type fixnum)
+  (ops nil :type list)
+  (lit nil :type list)
+  (dynamic-p nil)
+  (has-case-ops nil))
+
+(defun %tp-char (tp code)
+  "Add the character CODE to the literal of TP, and go past the character that
+was read."
+  (declare (type template-parse tp))
+  (dolist (b (code-to-utf8-bytes code (tp-utf8 tp)))
+    (push b (tp-lit tp)))
+  (incf (tp-i tp)))
+
+(defun %tp-flush (tp)
+  "End the literal of TP, and add it to its operations."
+  (declare (type template-parse tp))
+  (when (tp-lit tp)
+    (let ((bytes (nreverse (tp-lit tp))))
+      (push (replace (make-array (length bytes)
+                                 :element-type '(unsigned-byte 8))
+                     bytes)
+            (tp-ops tp))
+      (setf (tp-lit tp) nil))))
+
+(defun %tp-register (tp n)
+  "Add the register N to the operations of TP, and go past the character that
+was read."
+  (declare (type template-parse tp))
+  (%tp-flush tp)
+  (push n (tp-ops tp))
+  (setf (tp-dynamic-p tp) t)
+  (incf (tp-i tp)))
+
+(defun %tp-case-op (tp op)
+  "Add the case operation OP to the operations of TP, and go past the character
+that was read."
+  (declare (type template-parse tp))
+  (%tp-flush tp)
+  (push op (tp-ops tp))
+  (setf (tp-has-case-ops tp) t)
+  (incf (tp-i tp)))
+
+(defun %tp-numeric (tp)
+  "Add the byte of the numeric escape at the index of TP, if there is one.
+Return true if there was."
+  (declare (type template-parse tp))
+  (multiple-value-bind (byte end)
+      (numeric-escape (tp-template tp) (tp-i tp))
+    (when byte
+      (push byte (tp-lit tp))
+      (setf (tp-i tp) end))))
+
+(defun %tp-escape (tp)
+  "Read the character after a backslash of the template of TP."
+  (declare (type template-parse tp))
+  (let* ((template (tp-template tp))
+         (next (char template (tp-i tp)))
+         (gnu (not (tp-posix tp))))
+    (cond
+      ((char<= #\1 next #\9)
+       (%tp-register tp (- (char-code next) 48)))
+      ((and gnu (char= next #\0))
+       (%tp-register tp 0))
+      ((and gnu (member next '(#\U #\L #\u #\l #\E)))
+       (%tp-case-op tp (ecase next
+                         (#\U :case-upper)
+                         (#\L :case-lower)
+                         (#\u :case-next-upper)
+                         (#\l :case-next-lower)
+                         (#\E :case-end))))
+      ((char= next #\n)
+       (%tp-char tp 10))
+      ((and gnu (member next '(#\a #\f #\r #\v)))
+       (%tp-char tp (ecase next (#\a 7) (#\f 12) (#\r 13) (#\v 11))))
+      ;; the test reads the escape, if there is one
+      ((and gnu (member next '(#\x #\o #\d #\c)) (%tp-numeric tp)))
+      ((and gnu (char= next #\t))
+       (%tp-char tp 9))
+      (t
+       (%tp-char tp (char-code next))))))
+
+(defun %tp-read (tp)
+  "Read all of the template of TP into it."
+  (declare (type template-parse tp))
+  (let ((template (tp-template tp)))
+    (loop while (< (tp-i tp) (length template))
+          do (let ((ch (char template (tp-i tp))))
+               (cond
+                 ((char= ch #\&)
+                  (%tp-register tp 0))
+                 ((char/= ch #\\)
+                  (%tp-char tp (char-code ch)))
+                 (t
+                  (incf (tp-i tp))
+                  (if (< (tp-i tp) (length template))
+                      (%tp-escape tp)
+                      (%tp-char tp (char-code #\\))))))
+          finally (%tp-flush tp))))
+
+(defun %tp-fold-case (ops len utf8)
+  "The bytes that the operations OPS, a simple vector with no registers, write
+for a template of LEN characters, with the case escapes applied."
+  (declare (type fixnum len)
+           ;; a SAP is boxed to call EMIT-REPLACEMENT
+           (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (let ((slab (make-out-slab
+               :buf (make-array (max 16 len) :element-type '(unsigned-byte 8))))
+        (dummy-regs (make-array 2 :element-type 'fixnum :initial-element -1)))
+    (emit-replacement slab (null-sap) ops dummy-regs utf8)
+    (subseq (slab-buf slab) 0 (slab-len slab))))
+
 (defun parse-replacement-template (template &key (utf8 t) posix)
-  "Parse a sed s/// replacement string TEMPLATE into (VALUES REP-BYTES REP-OPS DYNAMIC-P).
-Handles &, \\0..\\9, \\n, \\t, escaped literals, and GNU \\L/\\U/\\l/\\u/\\E."
+  "Parse the replacement TEMPLATE of an s command into the bytes of a
+replacement without registers, the operations of one with registers, and
+whether it has registers.  It has `&', `\\0' to `\\9', `\\n', `\\t', escaped
+literals, and the GNU case escapes `\\L', `\\U', `\\l', `\\u' and `\\E'.
+POSIX turns off the GNU escapes."
   (declare (type string template))
   ;; Accumulates byte pieces, register indices, and case tokens.
   (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
-  (let ((ops nil)
-        (lit nil)
-        (dynamic-p nil)
-        (has-case-ops nil)
-        (len (length template))
-        (i 0))
-    (flet ((push-code (code)
-             (dolist (b (code-to-utf8-bytes code utf8))
-               (push b lit)))
-           (flush-lit ()
-             (when lit
-               (loop with bytes = (nreverse lit)
-                     with vec = (make-array (length bytes) :element-type '(unsigned-byte 8))
-                     for b in bytes
-                     for k of-type fixnum from 0
-                     do (setf (aref vec k) b)
-                     finally (return (push vec ops)))
-               (setf lit nil))))
-      (loop while (< i len)
-            for ch = (char template i)
-            do (cond
-                 ((char= ch #\&)
-                  (flush-lit)
-                  (push 0 ops)
-                  (setf dynamic-p t)
-                  (incf i))
-                 ((char= ch #\\)
-                  (incf i)
-                  (if (>= i len)
-                      (push-code (char-code #\\))
-                      (let ((next (char template i)))
-                        (cond
-                          ((char<= #\1 next #\9)
-                           (flush-lit)
-                           (push (- (char-code next) 48) ops)
-                           (setf dynamic-p t)
-                           (incf i))
-                          ((and (not posix) (char= next #\0))
-                           (flush-lit)
-                           (push 0 ops)
-                           (setf dynamic-p t)
-                           (incf i))
-                          ((and (not posix) (member next '(#\U #\L #\u #\l #\E)))
-                           (flush-lit)
-                           (push (ecase next
-                                   (#\U :case-upper)
-                                   (#\L :case-lower)
-                                   (#\u :case-next-upper)
-                                   (#\l :case-next-lower)
-                                   (#\E :case-end))
-                                 ops)
-                           (setf has-case-ops t)
-                           (incf i))
-                          ((char= next #\n)
-                           (push-code 10)
-                           (incf i))
-                          ((and (not posix) (member next '(#\a #\f #\r #\v)))
-                           (push-code (ecase next
-                                        (#\a 7) (#\f 12) (#\r 13) (#\v 11)))
-                           (incf i))
-                          ((and (not posix) (member next '(#\x #\o #\d #\c))
-                                (numeric-escape template i))
-                           (multiple-value-bind (byte end)
-                               (numeric-escape template i)
-                             (push byte lit)
-                             (setf i end)))
-                          ((and (not posix) (char= next #\t))
-                           (push-code 9)
-                           (incf i))
-                          (t
-                           (push-code (char-code next))
-                           (incf i))))))
-                 (t
-                  (push-code (char-code ch))
-                  (incf i))))
-      (flush-lit))
-    (let ((rev-ops (nreverse ops)))
+  (let ((tp (make-template-parse :template (coerce template 'simple-string)
+                                 :utf8 utf8 :posix posix)))
+    (%tp-read tp)
+    (let ((rev-ops (nreverse (tp-ops tp))))
       (cond
-        (dynamic-p
+        ((tp-dynamic-p tp)
          (values (make-array 0 :element-type '(unsigned-byte 8))
                  (coerce rev-ops 'simple-vector)
                  t))
-        (has-case-ops
-         ;; Fold purely static case escapes at compile time -> stays on literal fast path.
-         (let ((slab (make-out-slab :buf (make-array (max 16 len)
-                                                     :element-type '(unsigned-byte 8))))
-               (dummy-regs (make-array 2 :element-type 'fixnum :initial-element -1)))
-           (emit-replacement slab (null-sap) (coerce rev-ops 'simple-vector) dummy-regs utf8)
-           (values (subseq (slab-buf slab) 0 (slab-len slab)) #() nil)))
+        ((tp-has-case-ops tp)
+         ;; Fold purely static case escapes at compile time -> stays on
+         ;; literal fast path.
+         (values (%tp-fold-case (coerce rev-ops 'simple-vector)
+                                (length template) utf8)
+                 #() nil))
         (t
-         (let ((bytes (if rev-ops
-                          (the ub8-vector (first rev-ops))
-                          (make-array 0 :element-type '(unsigned-byte 8)))))
-           (values bytes #() nil)))))))
-
+         (values (if rev-ops
+                     (the ub8-vector (first rev-ops))
+                     (make-array 0 :element-type '(unsigned-byte 8)))
+                 #() nil))))))
 (defun pure-literal-p (regexp line-delim)
   "If REGEXP is solely (EXACTN, SUCCEED) with non-empty ASCII-safe bytes not
 containing LINE-DELIM, return its UB8-VECTOR literal, else NIL."
