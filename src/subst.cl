@@ -3084,109 +3084,175 @@ RELEASE-MMAP-P.  Return a write errno, or NIL."
         (when werr (return-from %step-fn-emit-block werr)))))
   nil)
 
-(defun %sed-step-filename-mmap-parallel (sap len delim start step start-line out-fd
-                                         filename-bytes threads release-mmap-p)
-  "Single-pass parallel 1 MiB block-counter overlapped with zero-copy writev(2)
-for non-quiet `start~step F`. Zero slab copy, bounded 8 MiB worker lookahead."
+(defstruct (block-pipe (:conc-name bp-) (:copier nil)
+                       (:constructor make-block-pipe
+                           (sap len delim step start-line out-fd
+                            release-mmap-p lease blk nblocks fsap fline-len
+                            iov-sap st)))
+  "The state of `start~step F' on memory that is read in blocks of BLK bytes:
+the memory at SAP, LEN bytes long, with lines ending in DELIM, the STEP, the
+number START-LINE of its first line, OUT-FD and RELEASE-MMAP-P to write it,
+the worker LEASE that counts the delimiters of the NBLOCKS blocks, and the
+file name line at FSAP, FLINE-LEN bytes long.  ST and IOV-SAP are the writer's
+counters and iovec array.  COUNTS, READY and CTRL are shared with the workers:
+the delimiters of each block, which blocks are counted, and the next block to
+claim, the block being written and a flag that stops the workers."
+  (sap nil :type sb-sys:system-area-pointer)
+  (len 0 :type fixnum)
+  (delim 10 :type (unsigned-byte 8))
+  (step 1 :type fixnum)
+  (start-line 1 :type fixnum)
+  (out-fd 0 :type fixnum)
+  (release-mmap-p nil)
+  (lease nil)
+  (blk 0 :type fixnum)
+  (nblocks 0 :type fixnum)
+  (fsap nil :type sb-sys:system-area-pointer)
+  (fline-len 0 :type fixnum)
+  (iov-sap nil :type sb-sys:system-area-pointer)
+  (st nil :type fixnum-vector)
+  (counts (make-array 0 :element-type 'fixnum) :type fixnum-vector)
+  (ready (make-array 0 :element-type '(unsigned-byte 8)) :type ub8-vector)
+  (ctrl (vector 0 0 0) :type simple-vector)
+  (dispatched-p nil)
+  (drained-p nil)
+  (write-err nil))
+
+(defconstant +block-lookahead+ 8
+  "How many blocks the workers may count ahead of the one that is written.")
+
+(defun %bp-start-counters (bp k)
+  "Start K workers of the block pipe BP on counting the delimiters of each
+block ahead of the writer, which waits for them."
+  (declare (type block-pipe bp)
+           (type fixnum k))
+  (let ((sap (bp-sap bp))
+        (len (bp-len bp))
+        (blk (bp-blk bp))
+        (nblocks (bp-nblocks bp))
+        (delim (bp-delim bp))
+        (counts (bp-counts bp))
+        (ready (bp-ready bp))
+        (ctrl (bp-ctrl bp)))
+    (dotimes (w (min nblocks k))
+      (dispatch-worker
+       (bp-lease bp) w
+       (lambda (buf-sap)
+         (declare (ignore buf-sap))
+         (let ((ok nil))
+           (unwind-protect
+                (progn
+                  (%step-fn-worker-loop sap len blk nblocks delim
+                                        +block-lookahead+ counts ready ctrl)
+                  (setf ok t))
+             (unless ok
+               (setf (svref ctrl 2) 2))))))
+      (setf (bp-dispatched-p bp) t))))
+
+(defun %bp-emit-blocks (bp flush-bytes)
+  "Write the blocks of the block pipe BP in order.  Stop at a write error, which
+is kept in BP, or when a worker failed.  A span of FLUSH-BYTES is written at
+once."
+  (declare (type block-pipe bp)
+           (type fixnum flush-bytes))
+  (let ((ready (bp-ready bp))
+        (ctrl (bp-ctrl bp))
+        (blk (bp-blk bp))
+        (len (bp-len bp)))
+    (dotimes (b (bp-nblocks bp))
+      (unless (%step-fn-wait-block ready ctrl b)
+        (return))
+      (let* ((cs (the fixnum (* b blk)))
+             (ce (min len (the fixnum (+ cs blk))))
+             (werr (%step-fn-emit-block
+                    (bp-out-fd bp) (bp-sap bp) cs ce (aref (bp-counts bp) b)
+                    (bp-delim bp) (bp-step bp) (bp-start-line bp)
+                    (bp-fsap bp) (bp-fline-len bp) (bp-iov-sap bp) (bp-st bp)
+                    ctrl (bp-release-mmap-p bp) flush-bytes)))
+        (when werr
+          (setf (bp-write-err bp) werr)
+          (return)))
+      (setf (svref ctrl 1) (1+ b)))))
+
+(defun %bp-flush-rest (bp)
+  "Write what the block pipe BP still queues, unless it failed to write."
+  (declare (type block-pipe bp))
+  (unless (bp-write-err bp)
+    (let ((werr (%step-fn-flush-iov (bp-out-fd bp) (bp-sap bp) (bp-iov-sap bp)
+                                    (bp-st bp) (bp-ctrl bp)
+                                    (bp-release-mmap-p bp) (bp-len bp))))
+      (when werr
+        (setf (bp-write-err bp) werr)))))
+
+(defun %bp-run (bp k)
+  "Run the block pipe BP with K workers.  Return a write errno, or NIL."
+  (declare (type block-pipe bp)
+           (type fixnum k))
+  (unwind-protect
+       (progn
+         (%bp-start-counters bp k)
+         (%bp-emit-blocks bp (* 4 1024 1024))
+         (%bp-flush-rest bp)
+         (setf (svref (bp-ctrl bp) 2) 1)
+         (let ((err (wait-lease (bp-lease bp))))
+           (setf (bp-drained-p bp) t)
+           (when err
+             (error err)))
+         (bp-write-err bp))
+    (when (and (bp-dispatched-p bp) (not (bp-drained-p bp)))
+      (setf (svref (bp-ctrl bp) 2) 1)
+      (ignore-errors (wait-lease (bp-lease bp))))))
+
+(defun %sed-step-filename-mmap-parallel (sap len delim start step start-line
+                                         out-fd filename-bytes threads
+                                         release-mmap-p)
+  "Write the memory at SAP, LEN bytes long with lines ending in DELIM, to
+OUT-FD, with the file name FILENAME-BYTES after every STEP lines from the line
+START, for the script `start~step F'.  START-LINE is the number of the first
+line.  THREADS, at most four, count the delimiters of blocks of 1 MiB ahead of
+the writer, which writes the memory itself with writev(2).  The memory is
+released as it is written if RELEASE-MMAP-P.  Return a write errno, or NIL."
   (declare (type sb-sys:system-area-pointer sap)
            (type fixnum len start step start-line out-fd threads)
            (type (unsigned-byte 8) delim)
            (type ub8-vector filename-bytes)
+           ;; the iovec array on the stack gives a boxed SAP
            (sb-ext:muffle-conditions sb-ext:compiler-note))
   (let* ((blk (* 1024 1024))
          (nblocks (ceiling len blk))
-         (workers (min nblocks (min (max 1 threads) 4)))
-         (lookahead 8)
-         (counts (make-array nblocks :element-type 'fixnum :initial-element 0))
-         (ready (make-array nblocks :element-type '(unsigned-byte 8) :initial-element 0))
-         ;; [0]=next-claim [1]=cur-block [2]=abort
-         (ctrl (vector 0 0 0))
+         (lease (checkout-workers (min nblocks (min (max 1 threads) 4))))
+         (k (lease-worker-count lease))
          (flen (length filename-bytes))
          (fline (make-array (1+ flen) :element-type '(unsigned-byte 8)))
-         (fline-len (1+ flen))
-         (lease (checkout-workers workers))
-         (dispatched-p nil)
-         (drained-p nil)
-         (write-err nil))
-    (declare (type fixnum blk nblocks workers lookahead flen fline-len)
-             (type fixnum-vector counts)
-             (type ub8-vector ready fline)
-             (type simple-vector ctrl))
-    (replace fline filename-bytes)
-    (setf (aref fline flen) delim)
+         (init-target (%next-step-line start-line start step))
+         (st (make-array 6 :element-type 'fixnum :initial-element 0)))
+    (declare (type fixnum blk nblocks k flen init-target)
+             (type fixnum-vector st))
     (unwind-protect
-         (let ((k (lease-worker-count lease)))
-           (declare (type fixnum k))
-           (when (zerop k)
-             (return-from %sed-step-filename-mmap-parallel
-               (%sed-step-filename-writev sap len delim start step start-line out-fd
-                                          filename-bytes release-mmap-p)))
-           (sb-sys:with-pinned-objects (fline)
-             (let* ((fsap (sb-sys:vector-sap fline))
-                    (init-target (%next-step-line start-line start step))
-                    (st (make-array 6 :element-type 'fixnum :initial-element 0))
-                    (flush-bytes (* 4 1024 1024)))
-               (declare (type fixnum init-target flush-bytes)
-                        (type fixnum-vector st))
-               (setf (aref st +sf-target+) init-target
-                     (aref st +sf-pending+) (if (= init-target start-line) 1 0))
-               (sb-alien:with-alien ((iov (array sb-alien:unsigned-char #.(* 512 16))))
-                 (let ((iov-sap (sb-alien:alien-sap iov)))
-                   (labels ((start-block-counters ()
-                              ;; The workers count the delimiters of each block
-                              ;; ahead of the writer, which waits for them.
-                              (dotimes (w (min nblocks k))
-                                (dispatch-worker
-                                 lease w
-                                 (lambda (buf-sap)
-                                   (declare (ignore buf-sap))
-                                   (let ((ok nil))
-                                     (unwind-protect
-                                          (progn
-                                            (%step-fn-worker-loop
-                                             sap len blk nblocks delim lookahead
-                                             counts ready ctrl)
-                                            (setf ok t))
-                                       (unless ok
-                                         (setf (svref ctrl 2) 2))))))
-                                (setf dispatched-p t)))
-                            (emit-blocks ()
-                              ;; Write the blocks in order.  Stop at a write
-                              ;; error or when a worker failed.
-                              (dotimes (b nblocks)
-                                (unless (%step-fn-wait-block ready ctrl b)
-                                  (return))
-                                (let* ((cs (* b blk))
-                                       (ce (min len (+ cs blk)))
-                                       (werr (%step-fn-emit-block
-                                              out-fd sap cs ce (aref counts b)
-                                              delim step start-line fsap fline-len
-                                              iov-sap st ctrl release-mmap-p
-                                              flush-bytes)))
-                                  (when werr
-                                    (setf write-err werr)
-                                    (return)))
-                                (setf (svref ctrl 1) (1+ b))))
-                            (flush-rest ()
-                              (unless write-err
-                                (let ((werr (%step-fn-flush-iov
-                                             out-fd sap iov-sap st ctrl
-                                             release-mmap-p len)))
-                                  (when werr
-                                    (setf write-err werr))))))
-                     (unwind-protect
-                          (progn
-                            (start-block-counters)
-                            (emit-blocks)
-                            (flush-rest)
-                            (setf (svref ctrl 2) 1)
-                            (let ((err (wait-lease lease)))
-                              (setf drained-p t)
-                              (when err (error err)))
-                            write-err)
-                       (when (and dispatched-p (not drained-p))
-                         (setf (svref ctrl 2) 1)
-                         (ignore-errors (wait-lease lease))))))))))
+         (cond
+           ((zerop k)
+            (%sed-step-filename-writev sap len delim start step start-line
+                                       out-fd filename-bytes release-mmap-p))
+           (t
+            (replace fline filename-bytes)
+            (setf (aref fline flen) delim
+                  (aref st +sf-target+) init-target
+                  (aref st +sf-pending+) (if (= init-target start-line) 1 0))
+            (sb-sys:with-pinned-objects (fline)
+              (sb-alien:with-alien ((iov (array sb-alien:unsigned-char
+                                                #.(* 512 16))))
+                (let ((bp (make-block-pipe
+                           sap len delim step start-line out-fd release-mmap-p
+                           lease blk nblocks (sb-sys:vector-sap fline)
+                           (1+ flen) (sb-alien:alien-sap iov) st)))
+                  (setf (bp-counts bp) (make-array nblocks
+                                                   :element-type 'fixnum
+                                                   :initial-element 0)
+                        (bp-ready bp) (make-array nblocks
+                                                  :element-type
+                                                  '(unsigned-byte 8)
+                                                  :initial-element 0))
+                  (%bp-run bp k))))))
       (release-workers lease))))
 
 (defun %sed-step-small-span (in-sap cs ce delim start step lno slab
