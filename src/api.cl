@@ -743,11 +743,157 @@ Returns (VALUES START-POS END-POS NEW-SKIP-REM NEW-TAKE-REM)."
               take-rem rem)))
     (values start-pos end-pos skip-rem take-rem)))
 
-(defun %process-head-or-quit-pread-parallel (in-fd out-fd size delim n1 n2 threads)
-  "Double-buffered parallel pread(2) + SIMD count executor for N1,N2p / LIMITq.
-Reads 512 KiB sub-blocks per worker (2 MiB waves across 4 workers, 4 MiB total buffer)
-overlapped with caller-thread writes, stopping cleanly at line N2.
-Returns (VALUES EXIT-STATUS KIND ERRNO), or (VALUES NIL NIL NIL) when no workers are free."
+(defstruct (wave-pipe (:conc-name wp-) (:copier nil))
+  "The state of an executor that reads a file in waves with the workers of a
+lease, into two buffers in turn, and handles one wave while the next is read."
+  (lease nil)
+  (k 0 :type fixnum)
+  (in-fd 0 :type fixnum)
+  (size 0 :type fixnum)
+  (delim 0 :type (unsigned-byte 8))
+  (wave-bytes 0 :type fixnum)
+  (buf0 (make-array 0 :element-type '(unsigned-byte 8)) :type ub8-vector)
+  (buf1 (make-array 0 :element-type '(unsigned-byte 8)) :type ub8-vector)
+  (sub-errs (make-array 0 :element-type 'fixnum) :type fixnum-vector)
+  ;; where the wave that is handled begins in the file, how long it is, how
+  ;; many sub-chunks it has, and which buffer holds it
+  (off 0 :type fixnum)
+  (cur-wlen 0 :type fixnum)
+  (wchunks 0 :type fixnum)
+  (cur-idx 0 :type fixnum)
+  ;; true while a wave is being read
+  (in-flight nil))
+
+(declaim (inline %wave-buffer %wave-array))
+(defun %wave-buffer (n)
+  "A new buffer of N bytes."
+  (declare (type (and fixnum unsigned-byte) n))
+  (make-array n :element-type '(unsigned-byte 8)))
+
+(defun %wave-array (k)
+  "A new array of K zeros, for what the K workers of a lease find."
+  (declare (type (and fixnum unsigned-byte) k))
+  (make-array k :element-type 'fixnum :initial-element 0))
+
+(defmacro %with-wave-buffers ((pipe) &body body)
+  "Run BODY with the buffers of PIPE pinned, so that their SAPs stay valid."
+  `(sb-sys:with-pinned-objects ((wp-buf0 ,pipe) (wp-buf1 ,pipe))
+     ,@body))
+
+(declaim (inline %wp-sap))
+(defun %wp-sap (pipe idx)
+  "The SAP of the buffer number IDX, 0 or 1, of PIPE, which is valid where the
+buffers are pinned."
+  (declare (type wave-pipe pipe)
+           (type fixnum idx)
+           ;; the SAP is boxed when the function is compiled by itself
+           (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (sb-sys:vector-sap (if (zerop idx) (wp-buf0 pipe) (wp-buf1 pipe))))
+
+(declaim (inline %wp-start))
+(defun %wp-start (pipe idx off len starts ends counts)
+  "Start reading LEN bytes from OFF in the file of PIPE into its buffer IDX.
+STARTS, ENDS and COUNTS get what the workers find.  Return the number of
+sub-chunks."
+  (declare (type wave-pipe pipe)
+           (type fixnum idx off len)
+           (type fixnum-vector starts ends counts)
+           (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (setf (wp-in-flight pipe) t)
+  (%dispatch-pread-count-wave (wp-lease pipe) (wp-in-fd pipe)
+                              (%wp-sap pipe idx) off len (wp-delim pipe)
+                              (wp-k pipe) starts ends counts
+                              (wp-sub-errs pipe)))
+
+(declaim (inline %wp-wait))
+(defun %wp-wait (pipe)
+  "Wait for the wave that is being read.  Return a read errno, or nil."
+  (declare (type wave-pipe pipe))
+  (let ((rerr (%finish-pread-count-wave (wp-lease pipe) (wp-wchunks pipe)
+                                        (wp-sub-errs pipe))))
+    (setf (wp-in-flight pipe) nil)
+    rerr))
+
+(defstruct (head-pipe (:include wave-pipe) (:conc-name hp-) (:copier nil))
+  "A wave pipe that writes the lines from the SKIP-REM+1th on, TAKE-REM of
+them."
+  (starts (make-array 0 :element-type 'fixnum) :type fixnum-vector)
+  (ends (make-array 0 :element-type 'fixnum) :type fixnum-vector)
+  (counts (make-array 0 :element-type 'fixnum) :type fixnum-vector)
+  (skip-rem 0 :type fixnum)
+  (take-rem 0 :type fixnum))
+
+(defun %head-pipe-step (pipe out-fd)
+  "Handle the wave of PIPE that has been read: write the lines that are wanted,
+and start reading the next wave.  Return nil to go on, or the values that end
+the executor: the exit status, and after an error its kind and errno."
+  (declare (type head-pipe pipe)
+           (type fixnum out-fd)
+           (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (let ((rerr (%wp-wait pipe)))
+    (when rerr
+      (return-from %head-pipe-step (values +exit-fatal+ :read rerr))))
+  (let* ((cur-sap (%wp-sap pipe (wp-cur-idx pipe)))
+         (next-off (+ (wp-off pipe) (wp-cur-wlen pipe))))
+    (declare (type fixnum next-off))
+    (multiple-value-bind (start-pos end-pos nskip ntake)
+        (%head-wave-bounds cur-sap (wp-wchunks pipe) (hp-starts pipe)
+                           (hp-ends pipe) (hp-counts pipe) (wp-delim pipe)
+                           (wp-cur-wlen pipe) (hp-skip-rem pipe)
+                           (hp-take-rem pipe))
+      (declare (type fixnum start-pos end-pos nskip ntake))
+      (setf (hp-skip-rem pipe) nskip
+            (hp-take-rem pipe) ntake)
+      (let* ((next-wlen (if (and (plusp ntake) (< next-off (wp-size pipe)))
+                            (min (wp-wave-bytes pipe)
+                                 (- (wp-size pipe) next-off))
+                            0))
+             (next-idx (- 1 (wp-cur-idx pipe)))
+             (next-wchunks (if (plusp next-wlen)
+                               (%wp-start pipe next-idx next-off next-wlen
+                                          (hp-starts pipe) (hp-ends pipe)
+                                          (hp-counts pipe))
+                               0)))
+        (declare (type fixnum next-wlen next-idx next-wchunks))
+        (when (and (zerop nskip) (> end-pos start-pos))
+          (let ((werr (full-write out-fd (sb-sys:sap+ cur-sap start-pos)
+                                  (- end-pos start-pos))))
+            (when werr
+              (return-from %head-pipe-step (values +exit-fatal+ :write werr)))))
+        (when (zerop next-wlen)
+          (return-from %head-pipe-step (values 0 nil nil)))
+        (setf (wp-off pipe) next-off
+              (wp-cur-wlen pipe) next-wlen
+              (wp-wchunks pipe) next-wchunks
+              (wp-cur-idx pipe) next-idx)
+        nil))))
+
+(defun %head-pipe-run (pipe out-fd)
+  "Run PIPE to its end, writing to OUT-FD.  Return the values of
+%PROCESS-HEAD-OR-QUIT-PREAD-PARALLEL."
+  (declare (type head-pipe pipe)
+           (type fixnum out-fd))
+  (%with-wave-buffers (pipe)
+    (unwind-protect
+         (let ((wlen0 (min (wp-wave-bytes pipe) (wp-size pipe))))
+           (setf (wp-cur-wlen pipe) wlen0
+                 (wp-wchunks pipe) (%wp-start pipe 0 0 wlen0 (hp-starts pipe)
+                                              (hp-ends pipe) (hp-counts pipe)))
+           (loop (multiple-value-bind (status kind errno)
+                     (%head-pipe-step pipe out-fd)
+                   (when status
+                     (return (values status kind errno))))))
+      (when (wp-in-flight pipe)
+        (ignore-errors (wait-lease (wp-lease pipe)))))))
+
+(defun %process-head-or-quit-pread-parallel (in-fd out-fd size delim n1 n2
+                                             threads)
+  "Print the lines N1 to N2, or those before the line LIMIT for LIMITq, of the
+file open as IN-FD, SIZE bytes long, with DELIM ending a line.  The file is
+read in waves by THREADS workers at most, 512 KiB each, in two buffers in
+turn, so that one is written while the other is read.  Return the exit
+status, and after an error its kind and errno, or nil three times if no
+workers are free."
   (declare (type fixnum in-fd out-fd size n1 n2 threads)
            (type (unsigned-byte 8) delim)
            (sb-ext:muffle-conditions sb-ext:compiler-note))
@@ -755,82 +901,25 @@ Returns (VALUES EXIT-STATUS KIND ERRNO), or (VALUES NIL NIL NIL) when no workers
     (unwind-protect
          (let ((k (lease-worker-count lease)))
            (declare (type fixnum k))
-           (when (zerop k)
-             (return-from %process-head-or-quit-pread-parallel (values nil nil nil)))
-           (let* ((blk (* 512 1024))
-                  (wave-bytes (the fixnum (* k blk)))
-                  (buf0 (make-array wave-bytes :element-type '(unsigned-byte 8)))
-                  (buf1 (make-array wave-bytes :element-type '(unsigned-byte 8)))
-                  (sub-starts (make-array k :element-type 'fixnum :initial-element 0))
-                  (sub-ends (make-array k :element-type 'fixnum :initial-element 0))
-                  (sub-counts (make-array k :element-type 'fixnum :initial-element 0))
-                  (sub-errs (make-array k :element-type 'fixnum :initial-element 0))
-                  (skip-rem (max 0 (1- n1)))
-                  (take-rem (1+ (- n2 (max 1 n1))))
-                  (off 0)
-                  (cur-idx 0)
-                  (in-flight nil))
-             (declare (type fixnum blk wave-bytes skip-rem take-rem off cur-idx)
-                      (type ub8-vector buf0 buf1)
-                      (type fixnum-vector sub-starts sub-ends sub-counts sub-errs))
-             (when (<= take-rem 0)
-               (return-from %process-head-or-quit-pread-parallel (values 0 nil nil)))
-             (sb-sys:with-pinned-objects (buf0 buf1)
-               (let ((sap0 (sb-sys:vector-sap buf0))
-                     (sap1 (sb-sys:vector-sap buf1)))
-                 (unwind-protect
-                      (let* ((wlen0 (min wave-bytes size))
-                             (wchunks (%dispatch-pread-count-wave
-                                       lease in-fd sap0 0 wlen0 delim k
-                                       sub-starts sub-ends sub-counts sub-errs))
-                             (cur-wlen wlen0))
-                        (declare (type fixnum wlen0 wchunks cur-wlen))
-                        (setf in-flight t)
-                        (loop
-                          (let ((rerr (%finish-pread-count-wave lease wchunks sub-errs)))
-                            (setf in-flight nil)
-                            (when rerr
-                              (return-from %process-head-or-quit-pread-parallel
-                                (values +exit-fatal+ :read rerr))))
-                          (let ((cur-sap (if (zerop cur-idx) sap0 sap1))
-                                (next-off (+ off cur-wlen)))
-                            (declare (type fixnum next-off))
-                            (multiple-value-bind (start-pos end-pos nskip ntake)
-                                (%head-wave-bounds cur-sap wchunks sub-starts sub-ends
-                                                   sub-counts delim cur-wlen skip-rem take-rem)
-                              (declare (type fixnum start-pos end-pos nskip ntake))
-                              (setf skip-rem nskip
-                                    take-rem ntake)
-                              (let ((next-wlen (if (and (plusp take-rem) (< next-off size))
-                                                   (min wave-bytes (- size next-off))
-                                                   0))
-                                    (next-wchunks 0)
-                                    (next-idx (- 1 cur-idx)))
-                                (declare (type fixnum next-wlen next-wchunks next-idx))
-                                (when (plusp next-wlen)
-                                  (setf next-wchunks
-                                        (%dispatch-pread-count-wave
-                                         lease in-fd (if (zerop next-idx) sap0 sap1)
-                                         next-off next-wlen delim k
-                                         sub-starts sub-ends sub-counts sub-errs)
-                                        in-flight t))
-                                (when (and (zerop skip-rem) (> end-pos start-pos))
-                                  (let ((werr (full-write out-fd (sb-sys:sap+ cur-sap start-pos)
-                                                          (- end-pos start-pos))))
-                                    (when werr
-                                      (return-from %process-head-or-quit-pread-parallel
-                                        (values +exit-fatal+ :write werr)))))
-                                (when (zerop next-wlen)
-                                  (return-from %process-head-or-quit-pread-parallel
-                                    (values 0 nil nil)))
-                                (setf off next-off
-                                      cur-wlen next-wlen
-                                      wchunks next-wchunks
-                                      cur-idx next-idx))))))
-                   (when in-flight
-                     (ignore-errors (wait-lease lease))))))))
+           (cond
+             ((zerop k)
+              (values nil nil nil))
+             ((<= (1+ (- n2 (max 1 n1))) 0)
+              (values 0 nil nil))
+             (t
+              (%head-pipe-run
+               (make-head-pipe :lease lease :k k :in-fd in-fd :size size
+                               :delim delim :wave-bytes (* k 512 1024)
+                               :buf0 (%wave-buffer (* k 512 1024))
+                               :buf1 (%wave-buffer (* k 512 1024))
+                               :sub-errs (%wave-array k)
+                               :starts (%wave-array k)
+                               :ends (%wave-array k)
+                               :counts (%wave-array k)
+                               :skip-rem (max 0 (1- n1))
+                               :take-rem (1+ (- n2 (max 1 n1))))
+               out-fd))))
       (release-workers lease))))
-
 (defun %emit-step-filename-wave (out-fd cur-sap fsap fline-len wlen delim
                                  wchunks sub-starts sub-ends sub-counts
                                  iov-sap lno target step)
