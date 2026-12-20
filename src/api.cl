@@ -982,105 +982,135 @@ alternating gaps and filename records via writev(2). Returns (VALUES NEW-LNO NEW
       (flush-iov)
       (values lno target nil))))
 
+(defstruct (step-pipe (:include wave-pipe) (:conc-name stp-) (:copier nil))
+  "A wave pipe that writes the file name after every STEP lines from the
+line TARGET on, with LNO the number of the line that the wave begins at.
+FLINE holds the file name and the delimiter.  The workers of the wave that
+is handled leave what they find in the CUR arrays, and those of the one
+that is read in the NEXT ones."
+  (fline (%wave-buffer 0) :type ub8-vector)
+  (lno 1 :type fixnum)
+  (target 1 :type fixnum)
+  (step 1 :type fixnum)
+  (cur-starts (%wave-array 0) :type fixnum-vector)
+  (cur-ends (%wave-array 0) :type fixnum-vector)
+  (cur-counts (%wave-array 0) :type fixnum-vector)
+  (next-starts (%wave-array 0) :type fixnum-vector)
+  (next-ends (%wave-array 0) :type fixnum-vector)
+  (next-counts (%wave-array 0) :type fixnum-vector))
+
+(defun %step-pipe-step (pipe out-fd iov-sap)
+  "Handle the wave of PIPE that has been read: write it with the file names
+between the lines, using the iovec at IOV-SAP, and start reading the next
+wave.  Return nil to go on, or the values that end the executor: the exit
+status, and after an error its kind and errno."
+  (declare (type step-pipe pipe)
+           (type fixnum out-fd)
+           (type sb-sys:system-area-pointer iov-sap)
+           (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (let ((rerr (%wp-wait pipe)))
+    (when rerr
+      (return-from %step-pipe-step (values +exit-fatal+ :read rerr))))
+  (let* ((cur-sap (%wp-sap pipe (wp-cur-idx pipe)))
+         (next-off (+ (wp-off pipe) (wp-cur-wlen pipe)))
+         (next-wlen (if (< next-off (wp-size pipe))
+                        (min (wp-wave-bytes pipe) (- (wp-size pipe) next-off))
+                        0))
+         (next-idx (- 1 (wp-cur-idx pipe)))
+         (next-wchunks (if (plusp next-wlen)
+                           (%wp-start pipe next-idx next-off next-wlen
+                                      (stp-next-starts pipe)
+                                      (stp-next-ends pipe)
+                                      (stp-next-counts pipe))
+                           0)))
+    (declare (type fixnum next-off next-wlen next-idx next-wchunks))
+    (multiple-value-bind (lno target werr)
+        (sb-sys:with-pinned-objects ((stp-fline pipe))
+          (%emit-step-filename-wave
+           out-fd cur-sap (sb-sys:vector-sap (stp-fline pipe))
+           (length (stp-fline pipe)) (wp-cur-wlen pipe) (wp-delim pipe)
+           (wp-wchunks pipe) (stp-cur-starts pipe) (stp-cur-ends pipe)
+           (stp-cur-counts pipe) iov-sap (stp-lno pipe) (stp-target pipe)
+           (stp-step pipe)))
+      (when werr
+        (return-from %step-pipe-step (values +exit-fatal+ :write werr)))
+      (setf (stp-lno pipe) lno
+            (stp-target pipe) target))
+    (when (zerop next-wlen)
+      (return-from %step-pipe-step (values 0 nil nil)))
+    (rotatef (stp-cur-starts pipe) (stp-next-starts pipe))
+    (rotatef (stp-cur-ends pipe) (stp-next-ends pipe))
+    (rotatef (stp-cur-counts pipe) (stp-next-counts pipe))
+    (setf (wp-off pipe) next-off
+          (wp-cur-wlen pipe) next-wlen
+          (wp-wchunks pipe) next-wchunks
+          (wp-cur-idx pipe) next-idx)
+    nil))
+
+(defun %step-pipe-run (pipe out-fd)
+  "Run PIPE to its end, writing to OUT-FD.  Return the values of
+%PROCESS-STEP-FILENAME-PREAD-PARALLEL."
+  (declare (type step-pipe pipe)
+           (type fixnum out-fd)
+           ;; the iovec is made on the stack, and its SAP is boxed
+           (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (%with-wave-buffers (pipe)
+    (sb-alien:with-alien ((iov (array sb-alien:unsigned-char #.(* 512 16))))
+      (let ((iov-sap (sb-alien:alien-sap iov))
+            (wlen0 (min (wp-wave-bytes pipe) (wp-size pipe))))
+        (unwind-protect
+             (progn
+               (setf (wp-cur-wlen pipe) wlen0
+                     (wp-wchunks pipe) (%wp-start pipe 0 0 wlen0
+                                                  (stp-cur-starts pipe)
+                                                  (stp-cur-ends pipe)
+                                                  (stp-cur-counts pipe)))
+               (loop (multiple-value-bind (status kind errno)
+                         (%step-pipe-step pipe out-fd iov-sap)
+                       (when status
+                         (return (values status kind errno))))))
+          (when (wp-in-flight pipe)
+            (ignore-errors (wait-lease (wp-lease pipe)))))))))
+
 (defun %process-step-filename-pread-parallel (in-fd out-fd size delim start step
                                               filename-bytes threads)
-  "Double-buffered parallel pread(2) + SIMD count + writev executor for non-quiet
-`start~step F` when STEP >= 16. Returns (VALUES EXIT-STATUS KIND ERRNO) or (VALUES NIL NIL NIL)
-when no pool workers are free."
+  "Print the file name FILENAME-BYTES after every STEP lines from the line
+START on, between the lines of the file open as IN-FD, SIZE bytes long, with
+DELIM ending a line, for the script start~step F when STEP is at least 16.
+The file is read in waves by THREADS workers at most, in two buffers in turn,
+and the output is written with writev(2).  Return the exit status, and after
+an error its kind and errno, or nil three times if no workers are free."
   (declare (type fixnum in-fd out-fd size start step threads)
            (type (unsigned-byte 8) delim)
            (type ub8-vector filename-bytes)
            (sb-ext:muffle-conditions sb-ext:compiler-note))
   (let ((lease (checkout-workers (min 4 (max 1 threads)))))
     (unwind-protect
-         (let ((k (lease-worker-count lease)))
-           (declare (type fixnum k))
-           (when (zerop k)
-             (return-from %process-step-filename-pread-parallel (values nil nil nil)))
-           (let* ((flen (length filename-bytes))
-                  (fline (make-array (1+ flen) :element-type '(unsigned-byte 8)))
-                  (fline-len (1+ flen))
-                  (wave-bytes (* 2 1024 1024))
-                  (buf0 (make-array wave-bytes :element-type '(unsigned-byte 8)))
-                  (buf1 (make-array wave-bytes :element-type '(unsigned-byte 8)))
-                  (sub-errs (make-array k :element-type 'fixnum :initial-element 0))
-                  (lno 1)
-                  (target (%next-step-line 1 start step))
-                  (off 0)
-                  (cur-idx 0)
-                  (in-flight nil))
-             (declare (type fixnum flen fline-len wave-bytes lno target off cur-idx)
-                      (type ub8-vector fline buf0 buf1)
-                      (type fixnum-vector sub-errs))
-             (replace fline filename-bytes)
-             (setf (aref fline flen) delim)
-             (sb-sys:with-pinned-objects (fline buf0 buf1)
-               (let ((fsap (sb-sys:vector-sap fline))
-                     (sap0 (sb-sys:vector-sap buf0))
-                     (sap1 (sb-sys:vector-sap buf1)))
-                 (sb-alien:with-alien ((iov (array sb-alien:unsigned-char #.(* 512 16))))
-                   (let ((iov-sap (sb-alien:alien-sap iov)))
-                     (unwind-protect
-                          (let* ((wlen0 (min wave-bytes size))
-                                 (cur-starts  (make-array k :element-type 'fixnum :initial-element 0))
-                                 (cur-ends    (make-array k :element-type 'fixnum :initial-element 0))
-                                 (cur-counts  (make-array k :element-type 'fixnum :initial-element 0))
-                                 (next-starts (make-array k :element-type 'fixnum :initial-element 0))
-                                 (next-ends   (make-array k :element-type 'fixnum :initial-element 0))
-                                 (next-counts (make-array k :element-type 'fixnum :initial-element 0))
-                                 (wchunks (%dispatch-pread-count-wave
-                                           lease in-fd sap0 0 wlen0 delim k
-                                           cur-starts cur-ends cur-counts sub-errs))
-                                 (cur-wlen wlen0))
-                            (declare (type fixnum wlen0 wchunks cur-wlen)
-                                     (type fixnum-vector cur-starts cur-ends cur-counts
-                                           next-starts next-ends next-counts))
-                            (setf in-flight t)
-                            (loop
-                              (let ((rerr (%finish-pread-count-wave lease wchunks sub-errs)))
-                                (setf in-flight nil)
-                                (when rerr
-                                  (return-from %process-step-filename-pread-parallel
-                                    (values +exit-fatal+ :read rerr))))
-                              (let* ((cur-sap (if (zerop cur-idx) sap0 sap1))
-                                     (next-off (+ off cur-wlen))
-                                     (next-wlen (if (< next-off size)
-                                                    (min wave-bytes (- size next-off))
-                                                    0))
-                                     (next-wchunks 0)
-                                     (next-idx (- 1 cur-idx)))
-                                (declare (type fixnum next-off next-wlen next-wchunks next-idx))
-                                (when (plusp next-wlen)
-                                  (setf next-wchunks
-                                        (%dispatch-pread-count-wave
-                                         lease in-fd (if (zerop next-idx) sap0 sap1)
-                                         next-off next-wlen delim k
-                                         next-starts next-ends next-counts sub-errs)
-                                        in-flight t))
-                                (multiple-value-bind (nl nt werr)
-                                    (%emit-step-filename-wave
-                                     out-fd cur-sap fsap fline-len cur-wlen delim
-                                     wchunks cur-starts cur-ends cur-counts
-                                     iov-sap lno target step)
-                                  (when werr
-                                    (return-from %process-step-filename-pread-parallel
-                                      (values +exit-fatal+ :write werr)))
-                                  (setf lno nl
-                                        target nt))
-                                (when (zerop next-wlen)
-                                  (return-from %process-step-filename-pread-parallel
-                                    (values 0 nil nil)))
-                                (rotatef cur-starts next-starts)
-                                (rotatef cur-ends next-ends)
-                                (rotatef cur-counts next-counts)
-                                (setf off next-off
-                                      cur-wlen next-wlen
-                                      wchunks next-wchunks
-                                      cur-idx next-idx))))
-                       (when in-flight
-                         (ignore-errors (wait-lease lease))))))))))
+         (let ((k (lease-worker-count lease))
+               (flen (length filename-bytes)))
+           (declare (type fixnum k flen))
+           (if (zerop k)
+               (values nil nil nil)
+               (let ((fline (%wave-buffer (1+ flen))))
+                 (replace fline filename-bytes)
+                 (setf (aref fline flen) delim)
+                 (%step-pipe-run
+                  (make-step-pipe :lease lease :k k :in-fd in-fd :size size
+                                  :delim delim :wave-bytes (* 2 1024 1024)
+                                  :buf0 (%wave-buffer (* 2 1024 1024))
+                                  :buf1 (%wave-buffer (* 2 1024 1024))
+                                  :sub-errs (%wave-array k)
+                                  :fline fline
+                                  :target (%next-step-line 1 start step)
+                                  :step step
+                                  :cur-starts (%wave-array k)
+                                  :cur-ends (%wave-array k)
+                                  :cur-counts (%wave-array k)
+                                  :next-starts (%wave-array k)
+                                  :next-ends (%wave-array k)
+                                  :next-counts (%wave-array k))
+                  out-fd))))
       (release-workers lease))))
-
 (declaim (inline %fd-mode-and-size))
 (defun %fd-mode-and-size (fd)
   "Return the mode and size of the open file FD, or NIL if fstat fails."
