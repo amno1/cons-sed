@@ -989,8 +989,117 @@ Returns >= 0 on match, -1 on miss, or -(p + 3) <= -3 on JIT fail-skip."
                 line-start line-content-end
                 line-content-end registers))
 
-(defun sed-subst-eol-suffix-chunk (spec es in-sap chunk-start chunk-end slab registers)
-  "Direct SIMD delimiter-driven substitution for EOL-anchored [cs]*<lit>$ / <lit>$."
+(defmacro do-delimiters ((pos sap i end delim) &body body)
+  "Run BODY with POS bound to each position of the byte DELIM in the memory at
+the SAP from the variable I to END, in order.  I is advanced to END.  The
+bytes are searched a vector at a time where there are vectors."
+  (let ((width (the fixnum (regex-simd-width 1)))
+        (delim-v (gensym "DELIM-V"))
+        (mask (gensym "M")))
+    `(progn
+       ,@(when (plusp width)
+           `((when (>= (- ,end ,i) ,width)
+               (let ((,delim-v (%broadcast-8 ,delim)))
+                 (loop while (<= (+ ,i ,width) ,end)
+                       do (let ((,mask (the (unsigned-byte 64)
+                                            (%mask-8= (%load-8 ,sap ,i)
+                                                      ,delim-v))))
+                            (declare (type (unsigned-byte 64) ,mask))
+                            (loop while (plusp ,mask)
+                                  do (let ((,pos (+ ,i (the (mod 64)
+                                                            (ftzcnt ,mask)))))
+                                       (declare (type fixnum ,pos))
+                                       ,@body
+                                       (setf ,mask (logand ,mask
+                                                           (1- ,mask))))))
+                          (incf ,i ,width))))))
+       (loop while (< ,i ,end)
+             do (when (= (sb-sys:sap-ref-8 ,sap ,i) ,delim)
+                  (let ((,pos ,i))
+                    (declare (type fixnum ,pos))
+                    ,@body))
+                (incf ,i)))))
+
+(declaim (inline %eol-in-cs-p %eol-lit-match-p %eol-match-start %eol-replace))
+(defun %eol-in-cs-p (b cs-lo cs-hi)
+  "True if the byte B is in the character set of an EOL suffix, which is
+the bits CS-LO for the bytes 0 to 63 and CS-HI for 64 to 127."
+  (declare (type (unsigned-byte 8) b)
+           (type (unsigned-byte 64) cs-lo cs-hi))
+  (cond ((< b 64) (logbitp b cs-lo))
+        ((< b 128) (logbitp (- b 64) cs-hi))
+        (t nil)))
+
+(defun %eol-lit-match-p (in-sap at lit lit-len lit0 case-fold)
+  "True if the literal LIT, LIT-LEN bytes long and starting with LIT0, is at the
+index AT of the memory at IN-SAP.  CASE-FOLD ignores the case."
+  (declare (type sb-sys:system-area-pointer in-sap)
+           (type fixnum at lit-len)
+           (type ub8-vector lit)
+           (type (unsigned-byte 8) lit0))
+  (cond
+    ((zerop lit-len) t)
+    ((= lit-len 1)
+     (let ((b (sb-sys:sap-ref-8 in-sap at)))
+       (declare (type (unsigned-byte 8) b))
+       (if case-fold
+           (= (if (<= 65 b 90) (+ b 32) b) lit0)
+           (= b lit0))))
+    (t
+     (literal-at-sap in-sap at lit case-fold))))
+
+(defun %eol-match-start (in-sap line-start line-end lit lit-len lit0 case-fold
+                         has-prefix cs-lo cs-hi min-prefix)
+  "Where the match of an EOL suffix starts in the line from LINE-START to
+LINE-END of the memory at IN-SAP, or -1 if it does not match.  It is the
+literal LIT at the end of the line, after at least MIN-PREFIX bytes of the
+character set CS-LO and CS-HI, which HAS-PREFIX says are there."
+  (declare (type sb-sys:system-area-pointer in-sap)
+           (type fixnum line-start line-end lit-len min-prefix)
+           (type ub8-vector lit)
+           (type (unsigned-byte 8) lit0)
+           (type (unsigned-byte 64) cs-lo cs-hi))
+  (let ((lit-start (- line-end lit-len)))
+    (declare (type fixnum lit-start))
+    (if (and (>= lit-start line-start)
+             (%eol-lit-match-p in-sap lit-start lit lit-len lit0 case-fold))
+        (let ((m-start lit-start))
+          (declare (type fixnum m-start))
+          (when has-prefix
+            (loop while (and (> m-start line-start)
+                             (%eol-in-cs-p (sb-sys:sap-ref-8 in-sap
+                                                             (1- m-start))
+                                           cs-lo cs-hi))
+                  do (decf m-start)))
+          (if (>= (- lit-start m-start) min-prefix)
+              m-start
+              -1))
+        -1)))
+
+(defun %eol-replace (slab in-sap rep-ops rep-bytes registers dynamic-rep-p utf8
+                     m-start m-end)
+  "Add the replacement for the match from M-START to M-END of the memory at
+IN-SAP to SLAB.  It is the operations REP-OPS, with REGISTERS holding the
+match, if DYNAMIC-REP-P, and the bytes REP-BYTES if not."
+  (declare (type out-slab slab)
+           (type sb-sys:system-area-pointer in-sap)
+           (type simple-vector rep-ops)
+           (type ub8-vector rep-bytes)
+           (type fixnum-vector registers)
+           (type fixnum m-start m-end))
+  (if dynamic-rep-p
+      (progn
+        (setf (aref registers 0) m-start
+              (aref registers 1) m-end)
+        (emit-replacement slab in-sap rep-ops registers utf8))
+      (slab-append-u8 slab rep-bytes)))
+
+(defun sed-subst-eol-suffix-chunk (spec es in-sap chunk-start chunk-end slab
+                                   registers)
+  "Substitute in the lines from CHUNK-START to CHUNK-END of the memory at IN-SAP
+for a SPEC whose pattern is an EOL suffix ES, [cs]*<lit>$ or <lit>$, looking
+for the line ends a vector at a time.  Write to SLAB, with REGISTERS to hold
+the match for the replacement."
   (declare (type subst-spec spec)
            (type eol-suffix es)
            (type sb-sys:system-area-pointer in-sap)
@@ -1022,82 +1131,31 @@ Returns >= 0 on match, -1 on miss, or -(p + 3) <= -3 on JIT fail-skip."
              (type (unsigned-byte 8) lit0 delim)
              (type (unsigned-byte 64) cs-lo cs-hi)
              (type simple-vector rep-ops))
-    (flet ((in-cs-p (b)
-             (declare (type (unsigned-byte 8) b))
-             (cond ((< b 64) (logbitp b cs-lo))
-                   ((< b 128) (logbitp (- b 64) cs-hi))
-                   (t nil)))
-           (lit-match-p (at)
-             (declare (type fixnum at))
-             (cond
-               ((zerop lit-len) t)
-               ((= lit-len 1)
-                (let ((b (sb-sys:sap-ref-8 in-sap at)))
-                  (declare (type (unsigned-byte 8) b))
-                  (if case-fold
-                      (= (if (<= 65 b 90) (+ b 32) b) lit0)
-                      (= b lit0))))
-               (t
-                (literal-at-sap in-sap at lit case-fold)))))
-      (declare (inline in-cs-p lit-match-p))
-      (macrolet ((handle-line (lce has-delim-p)
-                   `(let ((lit-start (- ,lce lit-len)))
-                      (declare (type fixnum lit-start))
-                      (when (and (>= lit-start line-start)
-                                 (lit-match-p lit-start))
-                        (let ((m-start lit-start))
-                          (declare (type fixnum m-start))
-                          (when has-prefix
-                            (loop while (and (> m-start line-start)
-                                             (in-cs-p (sb-sys:sap-ref-8 in-sap (1- m-start))))
-                                  do (decf m-start)))
-                          (when (>= (- lit-start m-start) min-prefix)
-                            (if quiet-p
-                                (progn
-                                  (slab-append-sap slab in-sap line-start m-start)
-                                  (if dynamic-rep-p
-                                      (progn
-                                        (setf (aref registers 0) m-start
-                                              (aref registers 1) ,lce)
-                                        (emit-replacement slab in-sap rep-ops registers utf8))
-                                      (slab-append-u8 slab rep-bytes))
-                                  ,(when has-delim-p
-                                     `(slab-append-byte slab delim)))
-                                (progn
-                                  (slab-append-sap slab in-sap cursor m-start)
-                                  (if dynamic-rep-p
-                                      (progn
-                                        (setf (aref registers 0) m-start
-                                              (aref registers 1) ,lce)
-                                        (emit-replacement slab in-sap rep-ops registers utf8))
-                                      (slab-append-u8 slab rep-bytes))
-                                  (setf cursor ,lce)))))))))
-        #.(let ((width (regex-simd-width 1)))
-            (when (plusp width)
-              `(when (>= (- chunk-end chunk-start) ,width)
-                 (let ((delim-v (%broadcast-8 delim)))
-                   (loop while (<= (+ i ,width) chunk-end)
-                         do (let ((m (the (unsigned-byte 64)
-                                          (%mask-8= (%load-8 in-sap i) delim-v))))
-                              (declare (type (unsigned-byte 64) m))
-                              (loop while (plusp m)
-                                    do (let ((nl (+ i (the (mod 64) (ftzcnt m)))))
-                                         (declare (type fixnum nl))
-                                         (handle-line nl t)
-                                         (setf line-start (1+ nl)
-                                               m (logand m (1- m))))))
-                            (incf i ,width))))))
-        (loop while (< i chunk-end)
-              do (when (= (sb-sys:sap-ref-8 in-sap i) delim)
-                   (handle-line i t)
-                   (setf line-start (1+ i)))
-                 (incf i))
-        (when (< line-start chunk-end)
-          (handle-line chunk-end nil))
-        (unless quiet-p
-          (if (= cursor chunk-start)
-              (slab-set-passthrough slab in-sap chunk-start chunk-end)
-              (slab-append-sap slab in-sap cursor chunk-end)))))))
+    (macrolet ((handle-line (line-end has-delim-p)
+                 `(let ((m-start (%eol-match-start in-sap line-start ,line-end
+                                                   lit lit-len lit0 case-fold
+                                                   has-prefix cs-lo cs-hi
+                                                   min-prefix)))
+                    (declare (type fixnum m-start))
+                    (when (>= m-start 0)
+                      (slab-append-sap slab in-sap
+                                       (if quiet-p line-start cursor) m-start)
+                      (%eol-replace slab in-sap rep-ops rep-bytes registers
+                                    dynamic-rep-p utf8 m-start ,line-end)
+                      (cond (quiet-p
+                             ,(when has-delim-p
+                                `(slab-append-byte slab delim)))
+                            (t
+                             (setf cursor ,line-end)))))))
+      (do-delimiters (nl in-sap i chunk-end delim)
+        (handle-line nl t)
+        (setf line-start (1+ nl)))
+      (when (< line-start chunk-end)
+        (handle-line chunk-end nil))
+      (unless quiet-p
+        (if (= cursor chunk-start)
+            (slab-set-passthrough slab in-sap chunk-start chunk-end)
+            (slab-append-sap slab in-sap cursor chunk-end))))))
 
 (defun sed-subst-chunk (spec in-sap chunk-start chunk-end slab registers)
   "Execute compiled SUBST-SPEC over [CHUNK-START, CHUNK-END) into SLAB.
