@@ -324,69 +324,92 @@ patch.  Return :DONE if the file is done, :ERROR after a message, and
                              (%fast-in-place-large
                               program spec target fd size threads patch-p
                               small-state)))))))))))
-(defun %process-in-place-file (program path suffix follow-symlinks threads
-                               &optional small-state)
-  "Edit PATH in-place with optional backup SUFFIX. Returns exit status (0 or 4)."
+(defun %open-for-edit (target)
+  "The descriptor of TARGET opened for reading, or nil after a message."
+  (handler-case (sb-posix:open target sb-posix:o-rdonly)
+    (sb-posix:syscall-error (e)
+      (diag-errno (sb-posix:syscall-errno e)
+                  "couldn't open file ~a" (quote-name target))
+      nil)))
+
+(defun %file-mode (fd)
+  "The permission bits of the file open as FD, or those of a new file."
+  (let ((mode #o644))
+    (with-fd-status (st fd)
+      (setf mode (logand (st-mode st) #o7777)))
+    mode))
+
+(defun %rename-or-complain (from to)
+  "Rename the file FROM to TO.  Return true, or nil after a message."
+  (handler-case (progn
+                  (sb-posix:rename from to)
+                  t)
+    (sb-posix:syscall-error (e)
+      (diag-errno (sb-posix:syscall-errno e)
+                  "cannot rename ~a to ~a" (quote-name from) (quote-name to))
+      nil)))
+
+(defun %edit-through-temp-file (program in-fd target path suffix threads)
+  "Run PROGRAM on the file TARGET, open as IN-FD, into a temporary file next to
+it, which then takes the place of TARGET.  A backup is kept under SUFFIX if
+it is not nil.  PATH is the name that the script sees.  Return the exit
+status."
   ;; Syscalls and path manipulations.
   (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (let ((tmp-path nil)
+        (tmp-fd -1)
+        (renamed-p nil)
+        (status 0))
+    (unwind-protect
+         (block edit
+           (let ((mode (%file-mode in-fd)))
+             (multiple-value-bind (tp tfd terr) (%make-temp-path target)
+               (when terr
+                 (diag-errno terr "couldn't open temporary file ~a"
+                             (quote-name target))
+                 (return-from edit +exit-fatal+))
+               (setf tmp-path tp
+                     tmp-fd tfd))
+             (multiple-value-bind (rc kind err)
+                 (process-fd-mmap-or-read program in-fd tmp-fd
+                                          :threads threads
+                                          :filename path)
+               (when kind
+                 (diag-errno err "~a" (if (eq kind :write)
+                                          "write error"
+                                          target))
+                 (return-from edit +exit-fatal+))
+               (setf status rc))
+             (ignore-errors (sb-posix:fchmod tmp-fd mode))
+             (ignore-errors (sb-posix:close tmp-fd))
+             (setf tmp-fd -1)
+             (when (and suffix
+                        (not (%rename-or-complain
+                              target (%backup-name target suffix))))
+               (return-from edit +exit-fatal+))
+             (unless (%rename-or-complain tmp-path target)
+               (return-from edit +exit-fatal+))
+             (setf renamed-p t)
+             status))
+      (ignore-errors (sb-posix:close in-fd))
+      (when (>= tmp-fd 0)
+        (ignore-errors (sb-posix:close tmp-fd)))
+      (when (and tmp-path (not renamed-p))
+        (ignore-errors (sb-posix:unlink tmp-path))))))
+
+(defun %process-in-place-file (program path suffix follow-symlinks threads
+                               &optional small-state)
+  "Edit the file PATH in place, and keep a backup under SUFFIX if it is not
+nil.  Return the exit status, 0 or 4."
   (let ((target (%resolve-in-place-target path follow-symlinks)))
     (when (null suffix)
       (case (%try-fast-in-place program target threads small-state)
         (:done (return-from %process-in-place-file 0))
         (:error (return-from %process-in-place-file +exit-fatal+))))
-    (let ((in-fd (handler-case (sb-posix:open target sb-posix:o-rdonly)
-                   (sb-posix:syscall-error (e)
-                     (diag-errno (sb-posix:syscall-errno e)
-                                 "couldn't open file ~a" (quote-name target))
-                     (return-from %process-in-place-file +exit-fatal+)))))
-      (let ((mode #o644)
-            (tmp-path nil)
-            (tmp-fd -1)
-            (renamed-p nil)
-            (status 0))
-        (unwind-protect
-             (progn
-               (with-fd-status (st in-fd)
-                 (setf mode (logand (st-mode st) #o7777)))
-               (multiple-value-bind (tp tfd terr) (%make-temp-path target)
-                 (when terr
-                   (diag-errno terr "couldn't open temporary file ~a" (quote-name target))
-                   (return-from %process-in-place-file +exit-fatal+))
-                 (setf tmp-path tp tmp-fd tfd))
-               (multiple-value-bind (rc kind err)
-                   (process-fd-mmap-or-read program in-fd tmp-fd
-                                            :threads threads
-                                            :filename path)
-                 (when kind
-                   (diag-errno err "~a" (if (eq kind :write) "write error" target))
-                   (return-from %process-in-place-file +exit-fatal+))
-                 (setf status rc))
-               (ignore-errors (sb-posix:fchmod tmp-fd mode))
-               (ignore-errors (sb-posix:close tmp-fd))
-               (setf tmp-fd -1)
-               (when suffix
-                 (let ((bak (%backup-name target suffix)))
-                   (handler-case (sb-posix:rename target bak)
-                     (sb-posix:syscall-error (e)
-                       (diag-errno (sb-posix:syscall-errno e)
-                                   "cannot rename ~a to ~a"
-                                   (quote-name target) (quote-name bak))
-                       (return-from %process-in-place-file +exit-fatal+)))))
-               (handler-case (progn
-                               (sb-posix:rename tmp-path target)
-                               (setf renamed-p t))
-                 (sb-posix:syscall-error (e)
-                   (diag-errno (sb-posix:syscall-errno e)
-                               "cannot rename ~a to ~a"
-                               (quote-name tmp-path) (quote-name target))
-                   (return-from %process-in-place-file +exit-fatal+))))
-          (ignore-errors (sb-posix:close in-fd))
-          (when (>= tmp-fd 0)
-            (ignore-errors (sb-posix:close tmp-fd)))
-          (when (and tmp-path (not renamed-p))
-            (ignore-errors (sb-posix:unlink tmp-path))))
-        status))))
-
+    (let ((in-fd (%open-for-edit target)))
+      (if in-fd
+          (%edit-through-temp-file program in-fd target path suffix threads)
+          +exit-fatal+))))
 (defun %finish-resumed-cycle (program state out-fd)
   "Run the cycle STATE kept for the next input, now that there is none."
   (sed.api::%execute-general-vm program (sb-sys:int-sap 0) 0 out-fd state t))
