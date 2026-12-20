@@ -1877,19 +1877,230 @@ strictly before DONE-END. Returns updated RELEASED-TO."
 ;;; out in chunk order.  The counters and flags that threads share live in
 ;;; the vector STATE, and the single mutex only puts threads to sleep and
 ;;; wakes them; the fast paths use compare-and-swap and memory barriers.
-(defun %run-wave-chunks (sap start total-end delim threads out-fd worker-init chunk-fn
-                         &key release-mmap-p bandwidth-bound-p pre-chunks aux-out-fd
-                              (slab-init-cap +wave-slab-init-bytes+) max-workers)
-  "Execute CHUNK-FN across SAP[START..TOTAL-END) using an atomic chunk queue
-with a bounded ordered slab ring drained by the caller thread.
-When AUX-OUT-FD is non-NIL, attaches a secondary non-passthrough OUT-SLAB in
-(SLAB-AUX SLAB) and flushes it in chunk order to AUX-OUT-FD.
-Returns NIL on success or write errno."
+(defstruct (wave-run (:conc-name wr-) (:copier nil)
+                     (:constructor make-wave-run
+                         (sap chunks chunk-fn out-fd aux-out-fd release-mmap-p
+                          released-to slab-cap aux-cap)))
+  "The state of one run of CHUNK-FN over the CHUNKS of the memory at SAP, the
+slabs of which are written to OUT-FD, and to AUX-OUT-FD if it is given, in
+chunk order.  The memory is released as it is written if RELEASE-MMAP-P, up to
+RELEASED-TO.  SLAB-CAP and AUX-CAP are the sizes of the slabs.  The other
+slots belong to the ring of slabs that the workers fill: its size, the slabs,
+the chunk that each slot holds, the shared STATE of the queue with its LOCK and
+two wait queues, the write errno and what has been done with the workers."
+  (sap nil :type sb-sys:system-area-pointer)
+  (chunks #() :type simple-vector)
+  (chunk-fn nil :type function)
+  (out-fd 0 :type fixnum)
+  (aux-out-fd nil)
+  (release-mmap-p nil)
+  (released-to 0 :type fixnum)
+  (slab-cap 0 :type fixnum)
+  (aux-cap 0 :type fixnum)
+  (ring-size 0 :type fixnum)
+  (slabs #() :type simple-vector)
+  (slot-ready (make-array 0 :element-type 'fixnum) :type fixnum-vector)
+  ;; [0]=next-claim [1]=next-write [2]=waiting-workers
+  ;; [3]=writer-waiting [4]=abort (0=ok, 1=write-err, 2=worker-err)
+  (state (vector 0 0 0 nil 0) :type simple-vector)
+  (lock (sb-thread:make-mutex :name "sed-ring-queue"))
+  (slot-free-wq (sb-thread:make-waitqueue :name "sed-slot-free"))
+  (chunk-ready-wq (sb-thread:make-waitqueue :name "sed-chunk-ready"))
+  (dispatched-p nil)
+  (drained-p nil)
+  (write-err nil))
+
+(defun %wr-aux-slab (wr)
+  "Make the slab of the wave run WR that takes the second output, if any."
+  (declare (type wave-run wr))
+  (when (wr-aux-out-fd wr)
+    (make-out-slab :init-cap (wr-aux-cap wr) :allow-pass nil)))
+
+(defun %wr-new-slab (wr)
+  "Make a slab for the wave run WR."
+  (declare (type wave-run wr))
+  (make-out-slab :init-cap (wr-slab-cap wr)
+                 :allow-pass t
+                 :aux (%wr-aux-slab wr)))
+
+(defun %wr-release-through (wr chunk-end)
+  "Release the memory of the wave run WR that is written, up to CHUNK-END."
+  (declare (type wave-run wr)
+           (type fixnum chunk-end))
+  (when (wr-release-mmap-p wr)
+    (setf (wr-released-to wr)
+          (%release-mmap-prefix (wr-sap wr) (wr-released-to wr) chunk-end))))
+
+(defun %wr-run-serial (wr worker-init)
+  "Run the wave run WR in this thread, with the state that WORKER-INIT makes.
+Return a write errno, or NIL."
+  (declare (type wave-run wr)
+           (type function worker-init))
+  (loop with slab = (%wr-new-slab wr)
+        with wstate = (funcall worker-init)
+        with chunks = (wr-chunks wr)
+        for idx of-type fixnum from 0 below (length chunks)
+        for range = (svref chunks idx)
+        do (slab-reset slab)
+           (funcall (wr-chunk-fn wr) (wr-sap wr) (car range) (cdr range) slab
+                    wstate)
+           (let ((werr (%flush-slabs (wr-out-fd wr) (wr-aux-out-fd wr) slab)))
+             (when werr
+               (return werr)))
+           (%wr-release-through wr (cdr range))))
+
+(defun %wr-abort (wr code)
+  "Stop the workers of the wave run WR, with the abort CODE."
+  (declare (type wave-run wr))
+  (%ring-notify-abort (wr-state wr) (wr-lock wr) (wr-chunk-ready-wq wr)
+                      (wr-slot-free-wq wr) code))
+
+(defun %wr-wake-writer-for (wr idx)
+  "Wake the writer of the wave run WR if it sleeps until the chunk IDX."
+  (declare (type wave-run wr)
+           (type fixnum idx))
+  (let ((state (wr-state wr)))
+    (when (and (svref state +q-writer-waiting+)
+               (= idx (the fixnum (svref state +q-next-write+))))
+      (sb-thread:with-mutex ((wr-lock wr))
+        (when (svref state +q-writer-waiting+)
+          (sb-thread:condition-notify (wr-chunk-ready-wq wr)))))))
+
+(defun %wr-fill-chunk (wr idx wstate)
+  "Run the chunk IDX of the wave run WR with WSTATE, into its slab of the ring."
+  (declare (type wave-run wr)
+           (type fixnum idx))
+  (let* ((slot (rem idx (wr-ring-size wr)))
+         (range (svref (wr-chunks wr) idx))
+         (slab (slab-reset (svref (wr-slabs wr) slot))))
+    (declare (type fixnum slot))
+    (funcall (wr-chunk-fn wr) (wr-sap wr) (car range) (cdr range) slab wstate)
+    (sb-thread:barrier (:write))
+    (setf (aref (wr-slot-ready wr) slot) idx)
+    (sb-thread:barrier (:memory))
+    (%wr-wake-writer-for wr idx)))
+
+(defun %wr-work-until-done (wr wstate)
+  "Claim and run the chunks of the wave run WR with WSTATE until none is left."
+  (declare (type wave-run wr))
+  (loop for idx of-type fixnum = (%ring-claim-chunk
+                                  (wr-state wr) (wr-lock wr)
+                                  (wr-slot-free-wq wr) (length (wr-chunks wr))
+                                  (wr-ring-size wr))
+        while (>= idx 0)
+        do (%wr-fill-chunk wr idx wstate)))
+
+(defun %wr-worker-main (wr wstate)
+  "Work for the wave run WR with WSTATE.  Abort the run if that is left
+by anything but its end."
+  (declare (type wave-run wr))
+  (let ((completed-p nil))
+    (unwind-protect
+         (progn
+           (%wr-work-until-done wr wstate)
+           (setf completed-p t))
+      (unless completed-p
+        (%wr-abort wr 2)))))
+
+(defun %wr-stop-on-write-error (wr werr)
+  "Stop the wave run WR because writing failed with the errno WERR."
+  (declare (type wave-run wr))
+  (setf (wr-write-err wr) werr
+        (svref (wr-state wr) +q-abort+) 1)
+  (sb-thread:barrier (:memory))
+  (sb-thread:with-mutex ((wr-lock wr))
+    (sb-thread:condition-broadcast (wr-slot-free-wq wr))))
+
+(defun %wr-free-slot (wr idx)
+  "Tell the workers of the wave run WR that the chunk IDX is written."
+  (declare (type wave-run wr)
+           (type fixnum idx))
+  (let ((state (wr-state wr)))
+    (sb-thread:barrier (:memory))
+    (setf (svref state +q-next-write+) (1+ idx))
+    (sb-thread:barrier (:memory))
+    (when (plusp (the fixnum (svref state +q-waiting-workers+)))
+      (sb-thread:with-mutex ((wr-lock wr))
+        (sb-thread:condition-notify (wr-slot-free-wq wr))))))
+
+(defun %wr-write-in-order (wr)
+  "Write the slabs of the wave run WR in chunk order, in the caller's thread."
+  (declare (type wave-run wr))
+  (loop with size of-type fixnum = (wr-ring-size wr)
+        for idx of-type fixnum from 0 below (length (wr-chunks wr))
+        for slot of-type fixnum = (rem idx size)
+        do (unless (%ring-wait-chunk (wr-state wr) (wr-slot-ready wr)
+                                     (wr-lock wr) (wr-chunk-ready-wq wr)
+                                     idx slot)
+             (return))
+           (let ((werr (%flush-slabs (wr-out-fd wr) (wr-aux-out-fd wr)
+                                     (svref (wr-slabs wr) slot))))
+             (when werr
+               (%wr-stop-on-write-error wr werr)
+               (return)))
+           (%wr-release-through wr (cdr (svref (wr-chunks wr) idx)))
+           (%wr-free-slot wr idx)))
+
+(defun %wr-init-ring (wr nworkers)
+  "Make the ring of slabs of the wave run WR for NWORKERS workers."
+  (declare (type wave-run wr)
+           (type fixnum nworkers))
+  (let ((size (min (length (wr-chunks wr)) (+ nworkers 2))))
+    (declare (type fixnum size))
+    (setf (wr-ring-size wr) size
+          (wr-slabs wr) (make-array size)
+          (wr-slot-ready wr) (make-array size :element-type 'fixnum
+                                              :initial-element -1))
+    (dotimes (s size)
+      (setf (svref (wr-slabs wr) s) (%wr-new-slab wr)))))
+
+(defun %wr-run-ring (wr lease nworkers worker-init)
+  "Run the wave run WR on NWORKERS workers of LEASE, with the states that
+WORKER-INIT makes, while the caller writes the slabs.  Return a write errno,
+or NIL."
+  (declare (type wave-run wr)
+           (type fixnum nworkers)
+           (type function worker-init))
+  (%wr-init-ring wr nworkers)
+  (let ((wstates (make-array nworkers)))
+    (dotimes (w nworkers)
+      (setf (svref wstates w) (funcall worker-init)))
+    (unwind-protect
+         (progn
+           (dotimes (w nworkers)
+             (let ((wstate (svref wstates w)))
+               (dispatch-worker lease w
+                                (lambda (buf-sap)
+                                  (declare (ignore buf-sap))
+                                  (%wr-worker-main wr wstate)))
+               (setf (wr-dispatched-p wr) t)))
+           (%wr-write-in-order wr)
+           (let ((err (wait-lease lease)))
+             (setf (wr-drained-p wr) t)
+             (when err
+               (error err)))
+           (wr-write-err wr))
+      (when (and (wr-dispatched-p wr) (not (wr-drained-p wr)))
+        (%wr-abort wr 1)
+        (ignore-errors (wait-lease lease))))))
+
+(defun %run-wave-chunks (sap start total-end delim threads out-fd worker-init
+                         chunk-fn
+                         &key release-mmap-p bandwidth-bound-p pre-chunks
+                              aux-out-fd
+                              (slab-init-cap +wave-slab-init-bytes+)
+                              max-workers)
+  "Run CHUNK-FN over the lines of SAP[START..TOTAL-END), which end in DELIM,
+on THREADS workers, or at most four if BANDWIDTH-BOUND-P, and MAX-WORKERS if
+it is given.  Each worker has the state that WORKER-INIT makes, and the chunk
+function gets it as its last argument.  The chunks are PRE-CHUNKS if given.
+The slabs that the chunk function fills are written to OUT-FD in chunk order.
+With AUX-OUT-FD, a second slab for each chunk is written to it as well.  The
+memory written is released if RELEASE-MMAP-P.  Return NIL, or a write errno."
   (declare (type sb-sys:system-area-pointer sap)
            (type fixnum start total-end threads out-fd slab-init-cap)
            (type (unsigned-byte 8) delim)
-           (type function worker-init chunk-fn)
-           (sb-ext:muffle-conditions sb-ext:compiler-note))
+           (type function worker-init chunk-fn))
   (when (<= total-end start)
     (return-from %run-wave-chunks nil))
   (let* ((span (- total-end start))
@@ -1899,152 +2110,27 @@ Returns NIL on success or write errno."
          (workers (if max-workers
                       (min base-workers (max 1 (the fixnum max-workers)))
                       base-workers))
-         (slab-cap (min slab-init-cap (max 4096 span)))
          (chunks (or pre-chunks
-                     (compute-line-chunks sap total-end workers delim :start start)))
+                     (compute-line-chunks sap total-end workers delim
+                                          :start start)))
          (nchunks (length chunks))
-         (released-to (logand (+ start 4095) (lognot 4095)))
-         (aux-cap (min (* 512 1024) (max 4096 span))))
-    (declare (type fixnum span base-workers workers slab-cap nchunks released-to aux-cap)
+         (wr (make-wave-run sap chunks chunk-fn out-fd aux-out-fd
+                            release-mmap-p (logand (the fixnum (+ start 4095))
+                                    (lognot 4095))
+                            (min slab-init-cap (max 4096 span))
+                            (min (* 512 1024) (max 4096 span)))))
+    (declare (type fixnum span base-workers workers nchunks)
              (type simple-vector chunks))
-    (labels ((make-aux-slab ()
-               (when aux-out-fd
-                 (make-out-slab :init-cap aux-cap :allow-pass nil)))
-             (release-through (chunk-end)
-               (when release-mmap-p
-                 (setf released-to
-                       (%release-mmap-prefix sap released-to chunk-end))))
-             (run-serial ()
-               (let ((slab (make-out-slab :init-cap slab-cap
-                                          :allow-pass t
-                                          :aux (make-aux-slab)))
-                     (wstate (funcall worker-init)))
-                 (dotimes (idx nchunks nil)
-                   (let ((range (svref chunks idx)))
-                     (slab-reset slab)
-                     (funcall chunk-fn sap (car range) (cdr range) slab wstate)
-                     (let ((werr (%flush-slabs out-fd aux-out-fd slab)))
-                       (when werr
-                         (return-from run-serial werr)))
-                     (release-through (cdr range))))))
-             (run-ring (lease nworkers)
-               (declare (type fixnum nworkers))
-               (let* ((ring-size (min nchunks (+ nworkers 2)))
-                      (slabs (make-array ring-size))
-                      (slot-ready (make-array ring-size :element-type 'fixnum
-                                                        :initial-element -1))
-                      (wstates (make-array nworkers))
-                      ;; [0]=next-claim [1]=next-write [2]=waiting-workers
-                      ;; [3]=writer-waiting [4]=abort (0=ok, 1=write-err, 2=worker-err)
-                      (state (vector 0 0 0 nil 0))
-                      (lock (sb-thread:make-mutex :name "sed-ring-queue"))
-                      (slot-free-wq (sb-thread:make-waitqueue :name "sed-slot-free"))
-                      (chunk-ready-wq (sb-thread:make-waitqueue :name "sed-chunk-ready"))
-                      (dispatched-p nil)
-                      (drained-p nil)
-                      (write-err nil))
-                 (declare (type fixnum ring-size)
-                          (type simple-vector slabs wstates state)
-                          (type fixnum-vector slot-ready))
-                 (labels ((abort-ring (code)
-                            (%ring-notify-abort state lock chunk-ready-wq
-                                                slot-free-wq code))
-                          (wake-writer-for (idx)
-                            ;; The writer sleeps only when it waits for IDX.
-                            (when (and (svref state +q-writer-waiting+)
-                                       (= idx (the fixnum
-                                                   (svref state +q-next-write+))))
-                              (sb-thread:with-mutex (lock)
-                                (when (svref state +q-writer-waiting+)
-                                  (sb-thread:condition-notify chunk-ready-wq)))))
-                          (fill-chunk (idx wstate)
-                            (declare (type fixnum idx))
-                            (let* ((slot (rem idx ring-size))
-                                   (range (svref chunks idx))
-                                   (slab (slab-reset (svref slabs slot))))
-                              (declare (type fixnum slot))
-                              (funcall chunk-fn sap (car range) (cdr range)
-                                       slab wstate)
-                              (sb-thread:barrier (:write))
-                              (setf (aref slot-ready slot) idx)
-                              (sb-thread:barrier (:memory))
-                              (wake-writer-for idx)))
-                          (work-until-done (wstate)
-                            (loop
-                              (let ((idx (%ring-claim-chunk state lock slot-free-wq
-                                                            nchunks ring-size)))
-                                (declare (type fixnum idx))
-                                (when (< idx 0)
-                                  (return))
-                                (fill-chunk idx wstate))))
-                          (worker-main (wstate)
-                            (let ((completed-p nil))
-                              (unwind-protect
-                                   (progn (work-until-done wstate)
-                                          (setf completed-p t))
-                                (unless completed-p
-                                  (abort-ring 2)))))
-                          (stop-on-write-error (werr)
-                            (setf write-err werr
-                                  (svref state +q-abort+) 1)
-                            (sb-thread:barrier (:memory))
-                            (sb-thread:with-mutex (lock)
-                              (sb-thread:condition-broadcast slot-free-wq)))
-                          (free-slot-for-workers (idx)
-                            (sb-thread:barrier (:memory))
-                            (setf (svref state +q-next-write+) (1+ idx))
-                            (sb-thread:barrier (:memory))
-                            (when (plusp (the fixnum
-                                              (svref state +q-waiting-workers+)))
-                              (sb-thread:with-mutex (lock)
-                                (sb-thread:condition-notify slot-free-wq))))
-                          (write-in-order ()
-                            ;; The caller writes the slabs in chunk order.
-                            (loop for idx of-type fixnum from 0 below nchunks
-                                  for slot of-type fixnum = (rem idx ring-size)
-                                  do (unless (%ring-wait-chunk state slot-ready lock
-                                                               chunk-ready-wq idx slot)
-                                       (return))
-                                     (let ((werr (%flush-slabs out-fd aux-out-fd
-                                                               (svref slabs slot))))
-                                       (when werr
-                                         (stop-on-write-error werr)
-                                         (return)))
-                                     (release-through (cdr (svref chunks idx)))
-                                     (free-slot-for-workers idx))))
-                   (dotimes (s ring-size)
-                     (setf (svref slabs s)
-                           (make-out-slab :init-cap slab-cap :allow-pass t
-                                          :aux (make-aux-slab))))
-                   (dotimes (w nworkers)
-                     (setf (svref wstates w) (funcall worker-init)))
-                   (unwind-protect
-                        (progn
-                          (dotimes (w nworkers)
-                            (let ((wstate (svref wstates w)))
-                              (dispatch-worker lease w
-                                               (lambda (buf-sap)
-                                                 (declare (ignore buf-sap))
-                                                 (worker-main wstate)))
-                              (setf dispatched-p t)))
-                          (write-in-order)
-                          (let ((err (wait-lease lease)))
-                            (setf drained-p t)
-                            (when err (error err)))
-                          write-err)
-                     (when (and dispatched-p (not drained-p))
-                       (abort-ring 1)
-                       (ignore-errors (wait-lease lease))))))))
-      (when (or (= nchunks 1) (<= workers 1))
-        (return-from %run-wave-chunks (run-serial)))
-      (let ((lease (checkout-workers (min nchunks workers))))
-        (unwind-protect
-             (let ((k (lease-worker-count lease)))
-               (declare (type fixnum k))
-               (if (zerop k)
-                   (run-serial)
-                   (run-ring lease (min nchunks k))))
-          (release-workers lease))))))
+    (if (or (= nchunks 1) (<= workers 1))
+        (%wr-run-serial wr worker-init)
+        (let ((lease (checkout-workers (min nchunks workers))))
+          (unwind-protect
+               (let ((k (lease-worker-count lease)))
+                 (declare (type fixnum k))
+                 (if (zerop k)
+                     (%wr-run-serial wr worker-init)
+                     (%wr-run-ring wr lease (min nchunks k) worker-init)))
+            (release-workers lease))))))
 
 (defun sed-subst-slice-parallel (spec sap start end out-fd
                                  &key (threads (min 8 (ncpus)))
