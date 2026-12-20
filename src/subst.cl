@@ -747,9 +747,183 @@ containing LINE-DELIM, return its UB8-VECTOR literal, else NIL."
                     (slab-append-sap slab in-sap cursor line-end)
                     (setf pos line-end))))))))
 
-(defun sed-subst-utf8-syntax-chunk (spec cr in-sap chunk-start chunk-end slab registers)
-  "Hybrid SIMD-ASCII / UTF-8-codepoint substitution for \\w+, \\W+, \\s+, \\S+
-and sets of character classes like [[:alpha:]]+, in global non-quiet mode."
+(defmacro %utf8-copy-gap (rep-mode from to)
+  "Copy the input bytes FROM..TO, which no match covers, to the output of a
+UTF-8 syntax substitution.  With the REP-MODE :EMPTY or :BYTE the output goes
+to the buffer OUT-BUF at OUT-POS, and otherwise to the slab SLAB."
+  (if (member rep-mode '(:empty :byte))
+      `(let ((n (- ,to ,from)))
+         (declare (type fixnum n))
+         (cond
+           ((= n 1)
+            (setf (aref out-buf out-pos) (sb-sys:sap-ref-8 in-sap ,from))
+            (incf out-pos))
+           ((> n 1)
+            (sb-kernel:copy-ub8-from-system-area in-sap ,from out-buf out-pos
+                                                 n)
+            (incf out-pos n))))
+      `(slab-append-sap slab in-sap ,from ,to)))
+
+(defmacro %utf8-emit-match (rep-mode r-start r-end)
+  "Write the replacement for the match R-START..R-END to the output of a UTF-8
+syntax substitution.  REP-MODE says what the replacement is: :EMPTY, one byte
+REP0, or :GENERAL, which is REP-BYTES or, if DYNAMIC-REP-P, what REP-OPS makes
+of the match."
+  (ecase rep-mode
+    (:empty nil)
+    (:byte `(progn
+              (setf (aref out-buf out-pos) rep0)
+              (incf out-pos)))
+    (:general `(if dynamic-rep-p
+                   (progn
+                     (setf (aref registers 0) ,r-start
+                           (aref registers 1) ,r-end)
+                     (emit-replacement slab in-sap rep-ops registers t))
+                   (slab-append-u8 slab rep-bytes)))))
+
+(defmacro %utf8-nonascii-hit-p (syntax-mode cp)
+  "Say whether the code point CP, which is not ASCII, belongs to the runs of
+SYNTAX-MODE: :WORD, :SPACE, :CLASSES by CLASS-MASK, or the others' negation."
+  (ecase syntax-mode
+    (:word `(word-code-p ,cp))
+    (:not-word `(not (word-code-p ,cp)))
+    (:space `(space-code-p ,cp))
+    (:not-space `(not (space-code-p ,cp)))
+    (:classes `(charset-in-classes-p class-mask ,cp))
+    (:not-classes `(not (charset-in-classes-p class-mask ,cp)))))
+
+(defmacro %utf8-toggle-run (rep-mode pos)
+  "Start a run at POS if none is going, after copying the gap to it, and end
+the run there with its replacement if one is."
+  `(if (zerop in-run)
+       (progn
+         (%utf8-copy-gap ,rep-mode cursor ,pos)
+         (setf run-start ,pos
+               in-run 1))
+       (progn
+         (%utf8-emit-match ,rep-mode run-start ,pos)
+         (setf cursor ,pos
+               in-run 0))))
+
+(defmacro %utf8-step-edges (rep-mode base-pos edges-form)
+  "Toggle the run at each position of the bits set in EDGES-FORM, counted from
+BASE-POS."
+  `(let ((edges ,edges-form))
+     (declare (type (unsigned-byte 64) edges))
+     (loop while (plusp edges)
+           do (let ((p (+ ,base-pos (the (mod 64) (ftzcnt edges)))))
+                (declare (type fixnum p))
+                (%utf8-toggle-run ,rep-mode p)
+                (setf edges (logand edges (1- edges)))))))
+
+(defmacro %utf8-step-scalar-until (syntax-mode rep-mode stop-pos)
+  "Advance I to STOP-POS one character at a time, toggling the run where a
+character is in the runs of SYNTAX-MODE and the one before it is not, or the
+other way round."
+  `(loop while (< i ,stop-pos)
+         do (let ((b (sb-sys:sap-ref-8 in-sap i)))
+              (declare (type (unsigned-byte 8) b))
+              (if (< b 128)
+                  (let ((hit (if (if (< b 64)
+                                     (logbitp b ascii-lo)
+                                     (logbitp (- b 64) ascii-hi))
+                                 1 0)))
+                    (declare (type bit hit))
+                    (when (/= hit in-run)
+                      (%utf8-toggle-run ,rep-mode i))
+                    (incf i))
+                  (multiple-value-bind (cp next-i)
+                      (utf8-decode-sap in-sap i chunk-end)
+                    (declare (type fixnum cp next-i))
+                    (let ((hit (if (%utf8-nonascii-hit-p ,syntax-mode cp)
+                                   1 0)))
+                      (declare (type bit hit))
+                      (when (/= hit in-run)
+                        (%utf8-toggle-run ,rep-mode i)))
+                    (setf i next-i))))))
+
+(defmacro %utf8-simd-loop (syntax-mode rep-mode)
+  "Go through whole vectors of the input from I with SIMD, as long as there
+are any, and let the scalar code take the vectors that have a byte that is
+not ASCII.  Nothing is generated where there are no vectors."
+  (let* ((width (the fixnum (regex-simd-width 1)))
+         (wbits (if (= width 64) 64 32)))
+    (when (plusp width)
+      `(when (>= (- chunk-end chunk-start) ,width)
+         (sb-sys:with-pinned-objects (wide)
+           (let* ((tables (sb-sys:vector-sap wide))
+                  (low (%load-8 tables 0))
+                  (high (%load-8 tables 64))
+                  (nibble (%broadcast-8 15)))
+             (loop while (<= (+ i ,width) chunk-end)
+                   do (let* ((v (%load-8 in-sap i))
+                             (nonascii (%nonascii-mask-8 v)))
+                        (declare (type (unsigned-byte ,wbits) nonascii))
+                        (if (zerop nonascii)
+                            (let* ((m (%lut-mask v low high nibble))
+                                   (prev-m (logior (ldb (byte ,wbits 0)
+                                                        (ash m 1))
+                                                   in-run))
+                                   (edges (logxor m prev-m)))
+                              (declare (type (unsigned-byte ,wbits)
+                                             m prev-m edges))
+                              (when (plusp edges)
+                                (%utf8-step-edges ,rep-mode i edges))
+                              (incf i ,width))
+                            (let ((block-end (+ i ,width)))
+                              (declare (type fixnum block-end))
+                              (%utf8-step-scalar-until
+                               ,syntax-mode ,rep-mode block-end)))))))))))
+
+(defmacro %utf8-syntax-loop (syntax-mode rep-mode)
+  "The substitution of the runs of SYNTAX-MODE over the chunk, with the
+replacement of REP-MODE, one of :EMPTY, :BYTE and :GENERAL.  With the first
+two the output is written to a buffer directly."
+  (let ((fast-out (member rep-mode '(:empty :byte))))
+    `(let ((i chunk-start)
+           (cursor chunk-start)
+           (run-start chunk-start)
+           (in-run 0)
+           ,@(when fast-out
+               `((out-pos (slab-len slab))
+                 (out-buf (progn
+                            (slab-ensure slab (- chunk-end chunk-start))
+                            (slab-buf slab))))))
+       (declare (type fixnum i cursor run-start)
+                (type bit in-run)
+                ,@(when fast-out
+                    `((type fixnum out-pos)
+                      (type ub8-vector out-buf)))
+                (ignorable run-start))
+       (%utf8-simd-loop ,syntax-mode ,rep-mode)
+       (%utf8-step-scalar-until ,syntax-mode ,rep-mode chunk-end)
+       (cond
+         ((= in-run 1)
+          (%utf8-emit-match ,rep-mode run-start chunk-end)
+          ,@(when fast-out `((setf (slab-len slab) out-pos))))
+         ((= cursor chunk-start)
+          (slab-set-passthrough slab in-sap chunk-start chunk-end))
+         (t
+          (%utf8-copy-gap ,rep-mode cursor chunk-end)
+          ,@(when fast-out `((setf (slab-len slab) out-pos))))))))
+
+(defmacro %utf8-dispatch-syntax (rep-mode)
+  "Choose the loop for the syntax of the run CR by REP-MODE."
+  `(ecase (cr-utf8-syntax cr)
+     (:word (%utf8-syntax-loop :word ,rep-mode))
+     (:not-word (%utf8-syntax-loop :not-word ,rep-mode))
+     (:space (%utf8-syntax-loop :space ,rep-mode))
+     (:not-space (%utf8-syntax-loop :not-space ,rep-mode))
+     (:classes (%utf8-syntax-loop :classes ,rep-mode))
+     (:not-classes (%utf8-syntax-loop :not-classes ,rep-mode))))
+
+(defun sed-subst-utf8-syntax-chunk (spec cr in-sap chunk-start chunk-end slab
+                                    registers)
+  "Substitute the replacement of SPEC for the runs of characters of the syntax
+of CR, which is \\w+, \\W+, \\s+, \\S+ or a set of classes like [[:alpha:]]+,
+in the chunk CHUNK-START..CHUNK-END of the memory at IN-SAP, and add the result
+to SLAB.  ASCII is done with SIMD, and the rest by code point.  REGISTERS holds
+the match for a replacement that has to look at it."
   (declare (type subst-spec spec)
            (type charset-run cr)
            (type sb-sys:system-area-pointer in-sap)
@@ -773,164 +947,13 @@ and sets of character classes like [[:alpha:]]+, in global non-quiet mode."
              (type simple-vector rep-ops)
              (type (unsigned-byte 64) ascii-lo ascii-hi)
              (ignorable rep0 rep-ops wide class-mask))
-    (macrolet
-        ((gen-utf8-loop (syntax-mode rep-mode)
-           (let* ((width (regex-simd-width 1))
-                  (wbits (if (= width 64) 64 32))
-                  (fast-out (member rep-mode '(:empty :byte))))
-             `(let ((i chunk-start)
-                    (cursor chunk-start)
-                    (run-start chunk-start)
-                    (in-run 0)
-                    ,@(when fast-out
-                        `((out-pos (slab-len slab))
-                          (out-buf (progn
-                                     (slab-ensure slab (- chunk-end chunk-start))
-                                     (slab-buf slab))))))
-                (declare (type fixnum i cursor run-start)
-                         (type bit in-run)
-                         ,@(when fast-out
-                             `((type fixnum out-pos)
-                               (type ub8-vector out-buf)))
-                         (ignorable run-start))
-                (macrolet
-                    ((copy-gap (from to)
-                       ,(if fast-out
-                            ``(let ((n (- ,to ,from)))
-                                (declare (type fixnum n))
-                                (cond
-                                  ((= n 1)
-                                   (setf (aref out-buf out-pos)
-                                         (sb-sys:sap-ref-8 in-sap ,from))
-                                   (incf out-pos))
-                                  ((> n 1)
-                                   (sb-kernel:copy-ub8-from-system-area
-                                    in-sap ,from out-buf out-pos n)
-                                   (incf out-pos n))))
-                            ``(slab-append-sap slab in-sap ,from ,to)))
-                     (emit-match (r-start r-end)
-                       ,@(ecase rep-mode
-                           (:empty `((declare (ignore r-start r-end)) nil))
-                           (:byte  `((declare (ignore r-start r-end))
-                                     `(progn
-                                        (setf (aref out-buf out-pos) rep0)
-                                        (incf out-pos))))
-                           (:general `(`(if dynamic-rep-p
-                                            (progn
-                                              (setf (aref registers 0) ,r-start
-                                                    (aref registers 1) ,r-end)
-                                              (emit-replacement slab in-sap rep-ops registers t))
-                                            (slab-append-u8 slab rep-bytes))))))
-                     (nonascii-hit-p (cp)
-                       ,(ecase syntax-mode
-                          (:word ``(word-code-p ,cp))
-                          (:not-word ``(not (word-code-p ,cp)))
-                          (:space ``(space-code-p ,cp))
-                          (:not-space ``(not (space-code-p ,cp)))
-                          (:classes ``(charset-in-classes-p class-mask ,cp))
-                          (:not-classes
-                           ``(not (charset-in-classes-p class-mask ,cp)))))
-                     (step-edges (base-pos edges-form)
-                       `(let ((edges ,edges-form))
-                          (declare (type (unsigned-byte 64) edges))
-                          (loop while (plusp edges)
-                                do (let ((p (+ ,base-pos (the (mod 64) (ftzcnt edges)))))
-                                     (declare (type fixnum p))
-                                     (if (zerop in-run)
-                                         (progn
-                                           (copy-gap cursor p)
-                                           (setf run-start p
-                                                 in-run 1))
-                                         (progn
-                                           (emit-match run-start p)
-                                           (setf cursor p
-                                                 in-run 0)))
-                                     (setf edges (logand edges (1- edges)))))))
-                     (step-scalar-until (stop-pos)
-                       `(loop while (< i ,stop-pos)
-                              do (let ((b (sb-sys:sap-ref-8 in-sap i)))
-                                   (declare (type (unsigned-byte 8) b))
-                                   (if (< b 128)
-                                       (let ((hit (if (if (< b 64)
-                                                          (logbitp b ascii-lo)
-                                                          (logbitp (- b 64) ascii-hi))
-                                                      1 0)))
-                                         (declare (type bit hit))
-                                         (when (/= hit in-run)
-                                           (if (zerop in-run)
-                                               (progn
-                                                 (copy-gap cursor i)
-                                                 (setf run-start i
-                                                       in-run 1))
-                                               (progn
-                                                 (emit-match run-start i)
-                                                 (setf cursor i
-                                                       in-run 0))))
-                                         (incf i))
-                                       (multiple-value-bind (cp next-i)
-                                           (utf8-decode-sap in-sap i chunk-end)
-                                         (declare (type fixnum cp next-i))
-                                         (let ((hit (if (nonascii-hit-p cp) 1 0)))
-                                           (declare (type bit hit))
-                                           (when (/= hit in-run)
-                                             (if (zerop in-run)
-                                                 (progn
-                                                   (copy-gap cursor i)
-                                                   (setf run-start i
-                                                         in-run 1))
-                                                 (progn
-                                                   (emit-match run-start i)
-                                                   (setf cursor i
-                                                         in-run 0)))))
-                                         (setf i next-i)))))))
-                  ,@(when (plusp width)
-                      `((when (>= (- chunk-end chunk-start) ,width)
-                          (sb-sys:with-pinned-objects (wide)
-                            (let* ((tables (sb-sys:vector-sap wide))
-                                   (low (%load-8 tables 0))
-                                   (high (%load-8 tables 64))
-                                   (nibble (%broadcast-8 15)))
-                              (loop while (<= (+ i ,width) chunk-end)
-                                    do (let* ((v (%load-8 in-sap i))
-                                              (nonascii (%nonascii-mask-8 v)))
-                                         (declare (type (unsigned-byte ,wbits) nonascii))
-                                         (if (zerop nonascii)
-                                             (let* ((m (%lut-mask v low high nibble))
-                                                    (prev-m (logior (ldb (byte ,wbits 0) (ash m 1))
-                                                                    in-run))
-                                                    (edges (logxor m prev-m)))
-                                               (declare (type (unsigned-byte ,wbits) m prev-m edges))
-                                               (when (plusp edges)
-                                                 (step-edges i edges))
-                                               (incf i ,width))
-                                             (let ((block-end (+ i ,width)))
-                                               (declare (type fixnum block-end))
-                                               (step-scalar-until block-end))))))))))
-                  (step-scalar-until chunk-end)
-                  (cond
-                    ((= in-run 1)
-                     (emit-match run-start chunk-end)
-                     ,@(when fast-out `((setf (slab-len slab) out-pos))))
-                    ((= cursor chunk-start)
-                     (slab-set-passthrough slab in-sap chunk-start chunk-end))
-                    (t
-                     (copy-gap cursor chunk-end)
-                     ,@(when fast-out `((setf (slab-len slab) out-pos)))))))))
-
-         (dispatch-syntax (rep-mode)
-           `(ecase (cr-utf8-syntax cr)
-              (:word      (gen-utf8-loop :word ,rep-mode))
-              (:not-word  (gen-utf8-loop :not-word ,rep-mode))
-              (:space     (gen-utf8-loop :space ,rep-mode))
-              (:not-space (gen-utf8-loop :not-space ,rep-mode))
-              (:classes   (gen-utf8-loop :classes ,rep-mode))
-              (:not-classes (gen-utf8-loop :not-classes ,rep-mode)))))
-
-      (cond
-        ((and (not dynamic-rep-p) (= rep-len 0)) (dispatch-syntax :empty))
-        ((and (not dynamic-rep-p) (= rep-len 1)) (dispatch-syntax :byte))
-        (t                                        (dispatch-syntax :general))))))
-
+    (cond
+      ((and (not dynamic-rep-p) (= rep-len 0))
+       (%utf8-dispatch-syntax :empty))
+      ((and (not dynamic-rep-p) (= rep-len 1))
+       (%utf8-dispatch-syntax :byte))
+      (t
+       (%utf8-dispatch-syntax :general)))))
 ;;; 16-way specialized substitution chunk engine
 
 (declaim (inline %match-cand-in-sap))
