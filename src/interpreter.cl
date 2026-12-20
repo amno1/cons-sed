@@ -43,67 +43,111 @@
      (not (null (search-sap (sed-addr-regexp addr)
                             pat-sap 0 pat-len 0 pat-len pat-len regs))))))
 
-(defun %cmd-active-p (cmd pc in-range-vec end-line-vec line-no last-line-p pat-sap pat-len regs)
+(declaim (inline %range-end-hit-p))
+(defun %range-end-hit-p (a2 pc end-line-vec line-no last-line-p pat-sap pat-len
+                         regs)
+  "True if the line LINE-NO ends the open range of the command at PC, whose end
+address is A2."
+  (declare (type fixnum pc line-no pat-len)
+           (type fixnum-vector end-line-vec regs)
+           (type sb-sys:system-area-pointer pat-sap))
+  (ecase (sed-addr-kind a2)
+    (:rel-offset (>= line-no (aref end-line-vec pc)))
+    (:rel-step (and (>= line-no (aref end-line-vec pc))
+                    (zerop (mod line-no (sed-addr-n1 a2)))))
+    ((:line :last :step :regex)
+     (or (%addr-matches-p a2 line-no last-line-p pat-sap pat-len regs)
+         (and (eq (sed-addr-kind a2) :line)
+              (>= line-no (sed-addr-n1 a2)))))))
+
+(declaim (inline %in-open-range-p))
+(defun %in-open-range-p (a1 a2 pc in-range-vec end-line-vec line-no
+                         last-line-p pat-sap pat-len regs)
+  "True if the line LINE-NO is in the range of A1 and A2 that is open at the
+command PC.  Close the range if the line ends it."
+  (declare (type fixnum pc line-no pat-len)
+           (type simple-vector in-range-vec)
+           (type fixnum-vector end-line-vec regs)
+           (type sb-sys:system-area-pointer pat-sap))
+  (when (%range-end-hit-p a2 pc end-line-vec line-no last-line-p pat-sap
+                          pat-len regs)
+    (setf (svref in-range-vec pc)
+          (if (eq (sed-addr-kind a1) :line) :closed nil)))
+  ;; A line number end that n or N stepped over ends the range without this
+  ;; line being in it.
+  (not (and (eq (sed-addr-kind a2) :line)
+            (> line-no (sed-addr-n1 a2)))))
+
+(declaim (inline %range-begins-p))
+(defun %range-begins-p (a1 pc in-range-vec line-no last-line-p pat-sap
+                        pat-len regs)
+  "True if the line LINE-NO begins the range that starts at A1, for the command
+at PC."
+  (declare (type fixnum pc line-no pat-len)
+           (type simple-vector in-range-vec)
+           (type fixnum-vector regs)
+           (type sb-sys:system-area-pointer pat-sap))
+  ;; GNU sed: a range that starts at a line number also starts later, when
+  ;; that line was read by n or N, but only once.
+  (if (and (eq (sed-addr-kind a1) :line)
+           (plusp (sed-addr-n1 a1)))
+      (and (not (eq (svref in-range-vec pc) :closed))
+           (>= line-no (sed-addr-n1 a1)))
+      (%addr-matches-p a1 line-no last-line-p pat-sap pat-len regs)))
+
+(declaim (inline %open-range))
+(defun %open-range (a1 a2 pc in-range-vec end-line-vec line-no)
+  "Open the range of A1 and A2 for the command at PC, as the line LINE-NO
+begins it, or close it again at once if that line is the only one in it."
+  (declare (type fixnum pc line-no)
+           (type simple-vector in-range-vec)
+           (type fixnum-vector end-line-vec))
+  (case (sed-addr-kind a2)
+    (:rel-offset
+     (setf (aref end-line-vec pc) (+ line-no (sed-addr-n1 a2)))
+     (when (plusp (sed-addr-n1 a2))
+       (setf (svref in-range-vec pc) t)))
+    (:rel-step
+     (setf (aref end-line-vec pc) (1+ line-no))
+     (when (or (< line-no (sed-addr-n1 a2))
+               (not (zerop (mod line-no (sed-addr-n1 a2)))))
+       (setf (svref in-range-vec pc) t)))
+    (t
+     (unless (and (eq (sed-addr-kind a2) :line)
+                  (<= (sed-addr-n1 a2) line-no))
+       (setf (svref in-range-vec pc) t))))
+  (when (and (eq (sed-addr-kind a1) :line)
+             (or (eq (sed-addr-kind a2) :line)
+                 (and (eq (sed-addr-kind a2) :rel-offset)
+                      (zerop (sed-addr-n1 a2))))
+             (not (eq (svref in-range-vec pc) t)))
+    (setf (svref in-range-vec pc) :closed)))
+
+(defun %cmd-active-p (cmd pc in-range-vec end-line-vec line-no last-line-p
+                      pat-sap pat-len regs)
+  "True if the command CMD at PC applies to the line LINE-NO, which is the last
+if LAST-LINE-P.  The pattern space is PAT-SAP[0..PAT-LEN).  IN-RANGE-VEC and
+END-LINE-VEC hold the state of the ranges of all commands."
   (declare (type sed-cmd cmd)
            (type fixnum pc line-no pat-len)
            (type simple-vector in-range-vec)
            (type fixnum-vector end-line-vec)
            (type sb-sys:system-area-pointer pat-sap)
            (type fixnum-vector regs))
-  (let ((a1 (sed-cmd-addr1 cmd))
-        (a2 (sed-cmd-addr2 cmd)))
-    (let ((raw
-            (cond
-              ((null a1) t)
-              ((null a2) (%addr-matches-p a1 line-no last-line-p pat-sap pat-len regs))
-              ((eq (svref in-range-vec pc) t)
-               (let ((end-hit
-                       (ecase (sed-addr-kind a2)
-                         (:rel-offset (>= line-no (aref end-line-vec pc)))
-                         (:rel-step (and (>= line-no (aref end-line-vec pc))
-                                         (zerop (mod line-no (sed-addr-n1 a2)))))
-                         ((:line :last :step :regex)
-                          (or (%addr-matches-p a2 line-no last-line-p pat-sap pat-len regs)
-                              (and (eq (sed-addr-kind a2) :line)
-                                   (>= line-no (sed-addr-n1 a2))))))))
-                 (when end-hit
-                   (setf (svref in-range-vec pc)
-                         (if (eq (sed-addr-kind a1) :line) :closed nil)))
-                 ;; A line number end that n or N stepped over ends the
-                 ;; range without this line being in it.
-                 (not (and (eq (sed-addr-kind a2) :line)
-                           (> line-no (sed-addr-n1 a2))))))
-              (t
-               ;; GNU sed: a range that starts at a line number also starts
-               ;; later, when that line was read by n or N, but only once.
-               (when (if (and (eq (sed-addr-kind a1) :line)
-                              (plusp (sed-addr-n1 a1)))
-                         (and (not (eq (svref in-range-vec pc) :closed))
-                              (>= line-no (sed-addr-n1 a1)))
-                         (%addr-matches-p a1 line-no last-line-p pat-sap pat-len regs))
-                 (case (sed-addr-kind a2)
-                   (:rel-offset
-                    (setf (aref end-line-vec pc) (+ line-no (sed-addr-n1 a2)))
-                    (when (plusp (sed-addr-n1 a2))
-                      (setf (svref in-range-vec pc) t)))
-                   (:rel-step
-                    (setf (aref end-line-vec pc) (1+ line-no))
-                    (when (or (< line-no (sed-addr-n1 a2))
-                              (not (zerop (mod line-no (sed-addr-n1 a2)))))
-                      (setf (svref in-range-vec pc) t)))
-                   (t
-                    (unless (and (eq (sed-addr-kind a2) :line)
-                                 (<= (sed-addr-n1 a2) line-no))
-                      (setf (svref in-range-vec pc) t))))
-                 (when (and (eq (sed-addr-kind a1) :line)
-                            (or (eq (sed-addr-kind a2) :line)
-                                (and (eq (sed-addr-kind a2) :rel-offset)
-                                     (zerop (sed-addr-n1 a2))))
-                            (not (eq (svref in-range-vec pc) t)))
-                   (setf (svref in-range-vec pc) :closed))
-                 t)))))
-      (if (sed-cmd-negated cmd) (not raw) raw))))
-
+  (let* ((a1 (sed-cmd-addr1 cmd))
+         (a2 (sed-cmd-addr2 cmd))
+         (raw (cond
+                ((null a1) t)
+                ((null a2)
+                 (%addr-matches-p a1 line-no last-line-p pat-sap pat-len regs))
+                ((eq (svref in-range-vec pc) t)
+                 (%in-open-range-p a1 a2 pc in-range-vec end-line-vec line-no
+                                   last-line-p pat-sap pat-len regs))
+                ((%range-begins-p a1 pc in-range-vec line-no last-line-p
+                                  pat-sap pat-len regs)
+                 (%open-range a1 a2 pc in-range-vec end-line-vec line-no)
+                 t))))
+    (if (sed-cmd-negated cmd) (not raw) raw)))
 (defun %advance-empty-pos (sap pos pat-len utf8)
   (declare (type sb-sys:system-area-pointer sap)
            (type fixnum pos pat-len))
