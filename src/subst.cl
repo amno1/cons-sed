@@ -445,6 +445,7 @@ POSIX turns off the GNU escapes."
                      (the ub8-vector (first rev-ops))
                      (make-array 0 :element-type '(unsigned-byte 8)))
                  #() nil))))))
+
 (defun pure-literal-p (regexp line-delim)
   "If REGEXP is solely (EXACTN, SUCCEED) with non-empty ASCII-safe bytes not
 containing LINE-DELIM, return its UB8-VECTOR literal, else NIL."
@@ -1540,6 +1541,7 @@ CHUNK-END of the memory at IN-SAP."
       (when (< line-start chunk-end)
         (check-line chunk-end))
       nil)))
+
 (defun sed-subst-check-chunk (spec in-sap chunk-start chunk-end registers)
   "Return T if SPEC matches anywhere in [CHUNK-START, CHUNK-END), else NIL.
 Performs zero slab allocation."

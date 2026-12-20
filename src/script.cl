@@ -380,6 +380,7 @@ KEEP-ESCAPES, which is for `y///', `\\\\' becomes `\\' and `\\x' becomes `x'."
              (t
               (%ds-push ds ch)))
         finally (return (coerce (ds-out ds) 'simple-string))))
+
 (defun sr-read-regex-addr (sr delim)
   (let ((pat (sr-read-delimited sr delim :what "address regex"))
         (case-fold nil)
@@ -607,6 +608,7 @@ QUIET-P is true if the script is run with -n."
                                            :posix (sr-posix sr)
                                            :write-file (sf-write-file flags)
                                            :exec-p (sf-exec-p flags))))))
+
 (defun %build-y-spec (src dst)
   (declare (type string src dst)
            (sb-ext:muffle-conditions sb-ext:compiler-note))
@@ -967,6 +969,7 @@ kind of fast kernel that runs the script, or NIL, and the data of the kernel."
             (%fast-trim-pair (svref cmds 0) (svref cmds 1) quiet-p)
             (%not-fast)))
      (t (%not-fast)))))
+
 (defun sr-read-e-arg (sr)
   "Read optional shell command argument for `e'. Returns NIL for 0-arg `e',
 or a UB8-VECTOR for `e command'."

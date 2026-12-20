@@ -325,6 +325,7 @@ patch.  Return :DONE if the file is done, :ERROR after a message, and
                              (%fast-in-place-large
                               program spec target fd size threads patch-p
                               small-state)))))))))))
+
 (defun %open-for-edit (target)
   "The descriptor of TARGET opened for reading, or nil after a message."
   (handler-case (sb-posix:open target sb-posix:o-rdonly)
@@ -411,6 +412,7 @@ nil.  Return the exit status, 0 or 4."
       (if in-fd
           (%edit-through-temp-file program in-fd target path suffix threads)
           +exit-fatal+))))
+
 (defun %finish-resumed-cycle (program state out-fd)
   "Run the cycle STATE kept for the next input, now that there is none."
   (sed.api::%execute-general-vm program (sb-sys:int-sap 0) 0 out-fd state t))

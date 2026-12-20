@@ -177,6 +177,7 @@ in small pieces.  Return the exit status, and after a failure the kind of it,
               (return (values 0 nil nil)))
              ((/= (errno) sb-posix:eintr)
               (return (values +exit-fatal+ :read (errno)))))))
+
 (declaim (inline %kernel-status))
 (defun %kernel-status (werr)
   "The values of DISPATCH-PROGRAM for a kernel that ended with the write error
@@ -409,6 +410,7 @@ Returns (VALUES EXIT-STATUS WRITE-ERRNO QUIT-P)."
              (general)))
         (t
          (general))))))
+
 (defun %execute-general-vm (program sap len out-fd state last-file-p
                             &optional release-mmap-p (filename "-"))
   (declare (type sed-program program)
@@ -920,6 +922,7 @@ workers are free."
                                :take-rem (1+ (- n2 (max 1 n1))))
                out-fd))))
       (release-workers lease))))
+
 (defun %emit-step-filename-wave (out-fd cur-sap fsap fline-len wlen delim
                                  wchunks sub-starts sub-ends sub-counts
                                  iov-sap lno target step)
@@ -1111,6 +1114,7 @@ an error its kind and errno, or nil three times if no workers are free."
                                   :next-counts (%wave-array k))
                   out-fd))))
       (release-workers lease))))
+
 (declaim (inline %fd-mode-and-size))
 (defun %fd-mode-and-size (fd)
   "Return the mode and size of the open file FD, or NIL if fstat fails."
