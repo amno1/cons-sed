@@ -272,85 +272,114 @@ the expression number or the file name, to say where an error happened."
                    (parse-integer (sr-text sr)
                                   :start start :end (sr-pos sr)))))))
 
+(defstruct (delim-scan (:conc-name ds-) (:copier nil))
+  "What has been read of a delimited string, and where the reader is in a
+bracket expression: NIL outside one, :AFTER-OPEN just after the `[',
+:AFTER-NEG just after the `[^', and :IN inside.  BRACKET-SUB is the
+character of a `[:', `[.' or `[=' sub-bracket that is open, or NIL."
+  (out (make-array 32 :element-type 'character :adjustable t :fill-pointer 0)
+   :type (and (vector character) (not simple-array)))
+  (bracket-state nil)
+  (bracket-sub nil))
+
+(declaim (inline %ds-push))
+(defun %ds-push (ds ch)
+  "Add the character CH to what DS has read."
+  (declare (type delim-scan ds))
+  (vector-push-extend ch (ds-out ds)))
+
+(defun %ds-escape (sr ds delim translate-n brackets keep-escapes)
+  "Read what follows a backslash in the script SR, and add it to DS.  The
+other arguments are those of SR-READ-DELIMITED."
+  (declare (type delim-scan ds))
+  (let ((next (sr-next sr))
+        (bracket-state (ds-bracket-state ds)))
+    (unless next
+      (error 'sed-script-error :message "unterminated `\\'"))
+    (cond
+      ((and (null bracket-state) (char= next delim))
+       (%ds-push ds delim))
+      ((and translate-n (char= next #\n))
+       (%ds-push ds #\Newline))
+      ((char= next #\\)
+       (%ds-push ds #\\)
+       (when keep-escapes
+         (%ds-push ds #\\)))
+      ((and brackets (null bracket-state)
+            (member next '(#\x #\o #\d #\c))
+            (numeric-escape (sr-text sr) (1- (sr-pos sr))))
+       (multiple-value-bind (code end)
+           (numeric-escape (sr-text sr) (1- (sr-pos sr)))
+         ;; GNU sed hands the decoded character to the regexp as is.
+         (%ds-push ds (code-char code))
+         (setf (sr-pos sr) end)))
+      (t
+       (when keep-escapes
+         (%ds-push ds #\\))
+       (%ds-push ds next)))
+    (when (member bracket-state '(:after-open :after-neg))
+      (setf (ds-bracket-state ds) :in))))
+
+(defun %ds-in-bracket (sr ds ch)
+  "Add the character CH, read inside a bracket expression of the script SR, to
+DS, and follow what it does to the bracket expression."
+  (declare (type delim-scan ds))
+  (let ((state (ds-bracket-state ds))
+        (sub (ds-bracket-sub ds)))
+    (cond
+      (sub
+       (%ds-push ds ch)
+       (when (and (char= ch sub) (eql (sr-peek sr) #\]))
+         (%ds-push ds (sr-next sr))
+         (setf (ds-bracket-sub ds) nil))
+       (setf (ds-bracket-state ds) :in))
+      ((and (eq state :after-open) (char= ch #\^))
+       (%ds-push ds ch)
+       (setf (ds-bracket-state ds) :after-neg))
+      ((and (member state '(:after-open :after-neg)) (char= ch #\]))
+       (%ds-push ds ch)
+       (setf (ds-bracket-state ds) :in))
+      ((and (char= ch #\[) (member (sr-peek sr) '(#\: #\. #\=)))
+       (setf (ds-bracket-sub ds) (sr-next sr)
+             (ds-bracket-state ds) :in)
+       (%ds-push ds #\[)
+       (%ds-push ds (ds-bracket-sub ds)))
+      ((char= ch #\])
+       (%ds-push ds ch)
+       (setf (ds-bracket-state ds) nil))
+      (t
+       (%ds-push ds ch)
+       (setf (ds-bracket-state ds) :in)))))
+
 (defun sr-read-delimited (sr delim &key (translate-n t) (brackets t)
                                         (keep-escapes t)
                                         (what "'s' command"))
-  "Read characters up to unescaped DELIM; returns the extracted string.
-When BRACKETS is true (regexes), handles `[...]', `[]...]', `[^]...]', and
-POSIX sub-brackets `[:...:]', `[....]', `[=...=]'.  When KEEP-ESCAPES is NIL
-(for `y///'), `\\\\' collapses to `\\' and `\\x' emits `x'."
+  "Read the characters of the script SR up to an unescaped DELIM, and return
+them as a string.  WHAT names the command for the error if there is no DELIM.
+With BRACKETS, which is for regexes, a DELIM inside a bracket expression does
+not end the string.  With TRANSLATE-N, `\\n' is a newline.  Without
+KEEP-ESCAPES, which is for `y///', `\\\\' becomes `\\' and `\\x' becomes `x'."
   ;; Builds pattern/replacement strings dynamically.
   (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
-  (let ((out (make-array 32 :element-type 'character :adjustable t :fill-pointer 0))
-        (bracket-state nil)             ; nil, :after-open, :after-neg, :in
-        (bracket-sub nil))              ; nil or #\:, #\., #\=
-    (loop
-      (let ((ch (sr-next sr)))
-        (unless ch
-          (error 'sed-script-error
-                 :message (format nil "unterminated ~a" what)))
-        (cond
-          ((and (null bracket-state) (char= ch delim))
-           (return (coerce out 'simple-string)))
-          ((char= ch #\\)
-           (let ((next (sr-next sr)))
-             (unless next
-               (error 'sed-script-error :message "unterminated `\\'"))
-             (cond
-               ((and (null bracket-state) (char= next delim))
-                (vector-push-extend delim out))
-               ((and translate-n (char= next #\n))
-                (vector-push-extend #\Newline out))
-               ((char= next #\\)
-                (vector-push-extend #\\ out)
-                (when keep-escapes
-                  (vector-push-extend #\\ out)))
-               ((and brackets (null bracket-state)
-                     (member next '(#\x #\o #\d #\c))
-                     (numeric-escape (sr-text sr) (1- (sr-pos sr))))
-                (multiple-value-bind (code end)
-                    (numeric-escape (sr-text sr) (1- (sr-pos sr)))
-                  ;; GNU sed hands the decoded character to the regexp as is.
-                  (vector-push-extend (code-char code) out)
-                  (setf (sr-pos sr) end)))
-               (t
-                (when keep-escapes
-                  (vector-push-extend #\\ out))
-                (vector-push-extend next out)))
-             (when (member bracket-state '(:after-open :after-neg))
-               (setf bracket-state :in))))
-          ((and brackets bracket-state)
-           (cond
-             (bracket-sub
-              (vector-push-extend ch out)
-              (when (and (char= ch bracket-sub) (eql (sr-peek sr) #\]))
-                (vector-push-extend (sr-next sr) out)
-                (setf bracket-sub nil))
-              (setf bracket-state :in))
-             ((and (eq bracket-state :after-open) (char= ch #\^))
-              (vector-push-extend ch out)
-              (setf bracket-state :after-neg))
-             ((and (member bracket-state '(:after-open :after-neg)) (char= ch #\]))
-              (vector-push-extend ch out)
-              (setf bracket-state :in))
-             ((and (char= ch #\[) (member (sr-peek sr) '(#\: #\. #\=)))
-              (setf bracket-sub (sr-next sr)
-                    bracket-state :in)
-              (vector-push-extend #\[ out)
-              (vector-push-extend bracket-sub out))
-             ((char= ch #\])
-              (vector-push-extend ch out)
-              (setf bracket-state nil))
+  (loop with ds = (make-delim-scan)
+        for ch = (sr-next sr)
+        do (cond
+             ((null ch)
+              (error 'sed-script-error
+                     :message (format nil "unterminated ~a" what)))
+             ((and (null (ds-bracket-state ds)) (char= ch delim))
+              (loop-finish))
+             ((char= ch #\\)
+              (%ds-escape sr ds delim translate-n brackets keep-escapes))
+             ((and brackets (ds-bracket-state ds))
+              (%ds-in-bracket sr ds ch))
+             ((and brackets (char= ch #\[))
+              (setf (ds-bracket-state ds) :after-open
+                    (ds-bracket-sub ds) nil)
+              (%ds-push ds ch))
              (t
-              (vector-push-extend ch out)
-              (setf bracket-state :in))))
-          ((and brackets (char= ch #\[))
-           (setf bracket-state :after-open
-                 bracket-sub nil)
-           (vector-push-extend ch out))
-          (t
-           (vector-push-extend ch out)))))))
-
+              (%ds-push ds ch)))
+        finally (return (coerce (ds-out ds) 'simple-string))))
 (defun sr-read-regex-addr (sr delim)
   (let ((pat (sr-read-delimited sr delim :what "address regex"))
         (case-fold nil)
