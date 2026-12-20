@@ -495,8 +495,284 @@ containing LINE-DELIM, return its UB8-VECTOR literal, else NIL."
 
 ;;; Direct ASCII [charset]+ edge-transition substitution engine
 
-(defun sed-subst-charset-run-chunk (spec cr in-sap chunk-start chunk-end slab registers)
-  "Direct SIMD [charset]+ substitution bypassing %match-sap."
+(defmacro %run-copy-gap (rep-mode from to)
+  "Copy the input bytes FROM..TO, which no match covers, to the output of a
+substitution of runs.  With the REP-MODE :EMPTY or :BYTE the output goes to the
+buffer OUT-BUF at OUT-POS, and otherwise to the slab SLAB."
+  (if (member rep-mode '(:empty :byte))
+      `(let ((n (- ,to ,from)))
+         (declare (type fixnum n))
+         (cond
+           ((= n 1)
+            (setf (aref out-buf out-pos) (sb-sys:sap-ref-8 in-sap ,from))
+            (incf out-pos))
+           ((> n 1)
+            (sb-kernel:copy-ub8-from-system-area in-sap ,from out-buf out-pos
+                                                 n)
+            (incf out-pos n))))
+      `(slab-append-sap slab in-sap ,from ,to)))
+
+(defmacro %run-toggle (emit-macro rep-mode pos)
+  "Start a run at POS if none is going, after copying the gap to it, and end
+the run there if one is, with the replacement that the macro EMIT-MACRO writes
+for REP-MODE."
+  `(if (zerop in-run)
+       (progn
+         (%run-copy-gap ,rep-mode cursor ,pos)
+         (setf run-start ,pos
+               in-run 1))
+       (progn
+         (,emit-macro ,rep-mode run-start ,pos)
+         (setf cursor ,pos
+               in-run 0))))
+
+(defmacro %run-step-edges (emit-macro rep-mode base-pos edges-form)
+  "Toggle the run at each position of the bits set in EDGES-FORM, counted from
+BASE-POS, with the macro EMIT-MACRO for the replacement of REP-MODE."
+  `(let ((edges ,edges-form))
+     (declare (type (unsigned-byte 64) edges))
+     (loop while (plusp edges)
+           do (let ((p (+ ,base-pos (the (mod 64) (ftzcnt edges)))))
+                (declare (type fixnum p))
+                (%run-toggle ,emit-macro ,rep-mode p)
+                (setf edges (logand edges (1- edges)))))))
+
+(defmacro %with-run-state (rep-mode &body body)
+  "Run BODY with the variables of a substitution of runs over the chunk:
+I, the CURSOR up to which the input is done, where the RUN-START is, and
+whether IN-RUN.  With the REP-MODE :EMPTY or :BYTE the output is written
+to a buffer directly, with OUT-POS and OUT-BUF."
+  (let ((fast-out (member rep-mode '(:empty :byte))))
+    `(let ((i chunk-start)
+           (cursor chunk-start)
+           (run-start chunk-start)
+           (in-run 0)
+           ,@(when fast-out
+               `((out-pos (slab-len slab))
+                 (out-buf (progn
+                            (slab-ensure slab (- chunk-end chunk-start))
+                            (slab-buf slab))))))
+       (declare (type fixnum i cursor run-start)
+                (type bit in-run)
+                ,@(when fast-out
+                    `((type fixnum out-pos)
+                      (type ub8-vector out-buf)))
+                (ignorable run-start))
+       ,@body)))
+
+(defmacro %run-finish (emit-macro rep-mode)
+  "End a substitution of runs over the chunk: write the run that is open, or
+the input that is left, or hand the chunk on untouched if there was no match.
+The macro EMIT-MACRO writes the replacement for REP-MODE."
+  `(cond
+     ((= in-run 1)
+      (,emit-macro ,rep-mode run-start chunk-end)
+      ,@(when (member rep-mode '(:empty :byte))
+          `((setf (slab-len slab) out-pos))))
+     ((= cursor chunk-start)
+      (slab-set-passthrough slab in-sap chunk-start chunk-end))
+     (t
+      (%run-copy-gap ,rep-mode cursor chunk-end)
+      ,@(when (member rep-mode '(:empty :byte))
+          `((setf (slab-len slab) out-pos))))))
+
+(defmacro %cr-emit-rep (m-start m-end)
+  "Write the replacement for the match M-START..M-END to the slab."
+  `(if dynamic-rep-p
+       (progn
+         (setf (aref registers 0) ,m-start
+               (aref registers 1) ,m-end)
+         (emit-replacement slab in-sap rep-ops registers utf8))
+       (slab-append-u8 slab rep-bytes)))
+
+(defmacro %cr-emit-match (rep-mode r-start r-end)
+  "Write the replacement for the match R-START..R-END to the output of a
+charset run substitution.  REP-MODE says what the replacement is: :EMPTY, one
+byte REP0, or :GENERAL."
+  (ecase rep-mode
+    (:empty nil)
+    (:byte `(progn
+              (setf (aref out-buf out-pos) rep0)
+              (incf out-pos)))
+    (:general `(%cr-emit-rep ,r-start ,r-end))))
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defun %cr-simd-bindings (kind)
+    "The bindings of the vectors that the SIMD loop for the KIND of a charset
+run needs."
+    (let ((need-lut (member kind '(:pos-lut :neg-lut))))
+      `(,@(when (member kind '(:range :range2 :neg-range))
+            `((lo0-v (%broadcast-8 lo0))
+              (span0-v (%broadcast-8 span0))
+              (zero-v (%broadcast-8 0))))
+        ,@(when (eq kind :range2)
+            `((lo1-v (%broadcast-8 lo1))
+              (span1-v (%broadcast-8 span1))))
+        ,@(when (eq kind :neg-bytes2)
+            `((t0 (%broadcast-8 b0))
+              (t1 (%broadcast-8 b1))))
+        ,@(when (eq kind :neg-range)
+            `((delim-v (%broadcast-8 delim))))
+        ,@(when need-lut
+            `((tables (sb-sys:vector-sap
+                       (the (simple-array (unsigned-byte 8) (128)) wide)))
+              (low (%load-8 tables 0))
+              (high (%load-8 tables 64))
+              (nibble (%broadcast-8 15))))))))
+
+(defmacro %cr-simd-tail (kind rep-mode width wbits)
+  "Match the last bytes that do not fill a vector, with an overlapping load
+whose mask is cut to the bytes that are left.  The vectors are WIDTH bytes
+wide, and the masks WBITS bits."
+  `(when (< i chunk-end)
+     (let* ((rem (- chunk-end i))
+            (tail-i (- chunk-end ,width))
+            (skip (- i tail-i))
+            (valid (1- (the (unsigned-byte 64) (ash 1 rem))))
+            (raw-m (%cr-match-mask ,kind (%load-8 in-sap tail-i)
+                                   lo0-v span0-v lo1-v span1-v
+                                   t0 t1 delim-v low high nibble zero-v))
+            (m (ash (the (unsigned-byte 64) raw-m) (- skip)))
+            (prev-m (logand (logior (ldb (byte ,wbits 0) (ash m 1)) in-run)
+                            valid))
+            (edges (logxor m prev-m)))
+       (declare (type (integer 1 ,(1- (the fixnum width))) rem skip)
+                (type fixnum tail-i)
+                (type (unsigned-byte 64) valid raw-m m prev-m edges))
+       (when (plusp edges)
+         (%run-step-edges %cr-emit-match ,rep-mode i edges))
+       (setf i chunk-end))))
+
+(defmacro %cr-simd-loop (kind rep-mode)
+  "Go through the input from I with SIMD for the KIND of a charset run, whole
+vectors first and then the tail.  Nothing is generated where there are no
+vectors."
+  (let* ((width (the fixnum (regex-simd-width 1)))
+         (wbits (if (= width 64) 64 32)))
+    (when (plusp width)
+      `(when (>= (- chunk-end chunk-start) ,width)
+         (,@(if (member kind '(:pos-lut :neg-lut))
+                `(sb-sys:with-pinned-objects (wide))
+                `(progn))
+          (let* (,@(%cr-simd-bindings kind))
+            ,@(when (member kind '(:range :range2 :neg-range))
+                `((declare (ignorable zero-v))))
+            (loop while (<= (+ i ,width) chunk-end)
+                  do (let* ((m (%cr-match-mask
+                                ,kind (%load-8 in-sap i)
+                                lo0-v span0-v lo1-v span1-v
+                                t0 t1 delim-v low high nibble zero-v))
+                            (prev-m (logior (ldb (byte ,wbits 0) (ash m 1))
+                                            in-run))
+                            (edges (logxor m prev-m)))
+                       (declare (type (unsigned-byte ,wbits) m prev-m edges))
+                       (when (plusp edges)
+                         (%run-step-edges %cr-emit-match ,rep-mode i edges)))
+                     (incf i ,width))
+            (%cr-simd-tail ,kind ,rep-mode ,width ,wbits)))))))
+
+(defmacro %cr-scalar-loop (kind rep-mode)
+  "Go through the input from I one byte at a time for the KIND of a charset
+run.  This is for the tail without SIMD and for chunks shorter than a vector."
+  `(loop while (< i chunk-end)
+         for b of-type (unsigned-byte 8) = (sb-sys:sap-ref-8 in-sap i)
+         for hit of-type bit
+           = (if (%cr-scalar-match-p
+                  ,kind b lo0 hi0 lo1 hi1 b0 b1 delim
+                  (the (simple-array (unsigned-byte 8) (128)) wide))
+                 1 0)
+         do (when (/= hit in-run)
+              (%run-toggle %cr-emit-match ,rep-mode i))
+            (incf i)))
+
+(defmacro %cr-fused-global (kind rep-mode)
+  "The substitution of all the runs of the KIND of a charset run in one pass
+over the chunk, with the replacement of REP-MODE: :EMPTY, :BYTE or :GENERAL."
+  `(%with-run-state ,rep-mode
+     (%cr-simd-loop ,kind ,rep-mode)
+     (%cr-scalar-loop ,kind ,rep-mode)
+     (%run-finish %cr-emit-match ,rep-mode)))
+
+(defmacro %cr-dispatch-fused (rep-mode)
+  "Choose the one-pass loop for the kind of the charset run CR by REP-MODE."
+  `(ecase (cr-kind cr)
+     (:range (%cr-fused-global :range ,rep-mode))
+     (:range2 (%cr-fused-global :range2 ,rep-mode))
+     (:pos-lut (%cr-fused-global :pos-lut ,rep-mode))
+     (:neg-bytes2 (%cr-fused-global :neg-bytes2 ,rep-mode))
+     (:neg-range (%cr-fused-global :neg-range ,rep-mode))
+     (:neg-lut (%cr-fused-global :neg-lut ,rep-mode))))
+
+(defmacro %cr-subst-first-in-lines ()
+  "Replace the first run of the charset run CR in each line of the chunk."
+  `(let ((pos chunk-start)
+         (cursor chunk-start))
+     (declare (type fixnum pos cursor))
+     (loop
+       (let ((hit (simd-find-charset-run-start-sap in-sap pos chunk-end cr)))
+         (declare (type fixnum hit))
+         (when (< hit 0)
+           (if (= cursor chunk-start)
+               (slab-set-passthrough slab in-sap chunk-start chunk-end)
+               (slab-append-sap slab in-sap cursor chunk-end))
+           (return))
+         (let* ((run-end (simd-find-charset-run-end-sap
+                          in-sap (1+ hit) chunk-end cr))
+                (nl (simd-find-u8-sap-forward in-sap run-end chunk-end delim)))
+           (declare (type fixnum run-end nl))
+           (slab-append-sap slab in-sap cursor hit)
+           (%cr-emit-rep hit run-end)
+           (setf cursor run-end)
+           (if (< nl 0)
+               (progn
+                 (slab-append-sap slab in-sap cursor chunk-end)
+                 (return))
+               (setf pos (1+ nl))))))))
+
+(defmacro %cr-subst-matching-lines ()
+  "Replace the first run, or with GLOBAL-P every run, of the charset run CR in
+each line of the chunk that has one, and leave out the lines that have none."
+  `(loop with pos of-type fixnum = chunk-start
+         while (< pos chunk-end)
+         for hit of-type fixnum
+           = (simd-find-charset-run-start-sap in-sap pos chunk-end cr)
+         while (>= hit 0)
+         do (let* ((prev-nl (simd-find-u8-sap-backward
+                             in-sap chunk-start hit delim))
+                   (line-start (if (< prev-nl 0) chunk-start (1+ prev-nl)))
+                   (run-end (simd-find-charset-run-end-sap
+                             in-sap (1+ hit) chunk-end cr))
+                   (nl (simd-find-u8-sap-forward in-sap run-end chunk-end
+                                                 delim))
+                   (line-content-end (if (< nl 0) chunk-end nl))
+                   (line-end (if (< nl 0) chunk-end (1+ nl)))
+                   (cursor run-end))
+              (declare (type fixnum prev-nl line-start run-end nl
+                             line-content-end line-end cursor))
+              (slab-append-sap slab in-sap line-start hit)
+              (%cr-emit-rep hit run-end)
+              (when global-p
+                (loop while (< cursor line-content-end)
+                      for next-hit of-type fixnum
+                        = (simd-find-charset-run-start-sap
+                           in-sap cursor line-content-end cr)
+                      while (>= next-hit 0)
+                      do (let ((next-end (simd-find-charset-run-end-sap
+                                          in-sap (1+ next-hit)
+                                          line-content-end cr)))
+                           (declare (type fixnum next-end))
+                           (slab-append-sap slab in-sap cursor next-hit)
+                           (%cr-emit-rep next-hit next-end)
+                           (setf cursor next-end))))
+              (slab-append-sap slab in-sap cursor line-end)
+              (setf pos line-end))))
+
+(defun sed-subst-charset-run-chunk (spec cr in-sap chunk-start chunk-end slab
+                                    registers)
+  "Substitute the replacement of SPEC for the runs of the charset run CR, a
+[charset]+ that SIMD can find, in the chunk CHUNK-START..CHUNK-END of the
+memory at IN-SAP, and add the result to SLAB.  REGISTERS holds the match for a
+replacement that has to look at it."
   (declare (type subst-spec spec)
            (type charset-run cr)
            (type sb-sys:system-area-pointer in-sap)
@@ -526,243 +802,21 @@ containing LINE-DELIM, return its UB8-VECTOR literal, else NIL."
              (type fixnum rep-len hi0 hi1)
              (type (unsigned-byte 8) rep0 lo0 span0 lo1 span1 b0 b1 delim)
              (type simple-vector rep-ops)
-             (ignorable utf8 rep0 rep-ops lo0 span0 hi0 lo1 span1 hi1 b0 b1 delim wide))
-    (macrolet
-        ((emit-rep-general (m-start m-end)
-           `(if dynamic-rep-p
-                (progn
-                  (setf (aref registers 0) ,m-start
-                        (aref registers 1) ,m-end)
-                  (emit-replacement slab in-sap rep-ops registers utf8))
-                (slab-append-u8 slab rep-bytes)))
-
-         ;; Fused single-pass SIMD edge-transition loop for global-p=t, quiet-p=nil.
-         (gen-fused-global (kind rep-mode)
-           (let* ((width (regex-simd-width 1))
-                  (wbits (if (= width 64) 64 32))
-                  (need-lut (member kind '(:pos-lut :neg-lut)))
-                  (fast-out (member rep-mode '(:empty :byte))))
-             `(let ((i chunk-start)
-                    (cursor chunk-start)
-                    (run-start chunk-start)
-                    (in-run 0)
-                    ,@(when fast-out
-                        `((out-pos (slab-len slab))
-                          (out-buf (progn
-                                     (slab-ensure slab (- chunk-end chunk-start))
-                                     (slab-buf slab))))))
-                (declare (type fixnum i cursor run-start)
-                         (type bit in-run)
-                         ,@(when fast-out
-                             `((type fixnum out-pos)
-                               (type ub8-vector out-buf)))
-                         (ignorable run-start))
-                (macrolet
-                    ((copy-gap (from to)
-                       ,(if fast-out
-                            ``(let ((n (- ,to ,from)))
-                                (declare (type fixnum n))
-                                (cond
-                                  ((= n 1)
-                                   (setf (aref out-buf out-pos)
-                                         (sb-sys:sap-ref-8 in-sap ,from))
-                                   (incf out-pos))
-                                  ((> n 1)
-                                   (sb-kernel:copy-ub8-from-system-area
-                                    in-sap ,from out-buf out-pos n)
-                                   (incf out-pos n))))
-                            ``(slab-append-sap slab in-sap ,from ,to)))
-                     (emit-match (r-start r-end)
-                       ,@(ecase rep-mode
-                           (:empty `((declare (ignore r-start r-end)) nil))
-                           (:byte  `((declare (ignore r-start r-end))
-                                     `(progn
-                                        (setf (aref out-buf out-pos) rep0)
-                                        (incf out-pos))))
-                           (:general `(`(emit-rep-general ,r-start ,r-end)))))
-                     (step-edges (base-pos edges-form)
-                       `(let ((edges ,edges-form))
-                          (declare (type (unsigned-byte 64) edges))
-                          (loop while (plusp edges)
-                                do (let ((p (+ ,base-pos (the (mod 64) (ftzcnt edges)))))
-                                     (declare (type fixnum p))
-                                     (if (zerop in-run)
-                                         (progn
-                                           (copy-gap cursor p)
-                                           (setf run-start p
-                                                 in-run 1))
-                                         (progn
-                                           (emit-match run-start p)
-                                           (setf cursor p
-                                                 in-run 0)))
-                                     (setf edges (logand edges (1- edges))))))))
-                  ,@(when (plusp width)
-                      `((when (>= (- chunk-end chunk-start) ,width)
-                          (,@(if need-lut
-                                 `(sb-sys:with-pinned-objects (wide))
-                                 `(progn))
-                           (let* (,@(when (member kind '(:range :range2 :neg-range))
-                                      `((lo0-v (%broadcast-8 lo0))
-                                        (span0-v (%broadcast-8 span0))
-                                        (zero-v (%broadcast-8 0))))
-                                  ,@(when (eq kind :range2)
-                                      `((lo1-v (%broadcast-8 lo1))
-                                        (span1-v (%broadcast-8 span1))))
-                                  ,@(when (eq kind :neg-bytes2)
-                                      `((t0 (%broadcast-8 b0))
-                                        (t1 (%broadcast-8 b1))))
-                                  ,@(when (eq kind :neg-range)
-                                      `((delim-v (%broadcast-8 delim))))
-                                  ,@(when need-lut
-                                      `((tables (sb-sys:vector-sap
-                                                 (the (simple-array (unsigned-byte 8) (128)) wide)))
-                                        (low (%load-8 tables 0))
-                                        (high (%load-8 tables 64))
-                                        (nibble (%broadcast-8 15)))))
-                             ,@(when (member kind '(:range :range2 :neg-range))
-                                 `((declare (ignorable zero-v))))
-                             (loop while (<= (+ i ,width) chunk-end)
-                                   do (let* ((m (%cr-match-mask ,kind (%load-8 in-sap i)
-                                                                lo0-v span0-v lo1-v span1-v
-                                                                t0 t1 delim-v low high nibble zero-v))
-                                             (prev-m (logior (ldb (byte ,wbits 0) (ash m 1)) in-run))
-                                             (edges (logxor m prev-m)))
-                                        (declare (type (unsigned-byte ,wbits) m prev-m edges))
-                                        (when (plusp edges)
-                                          (step-edges i edges)))
-                                      (incf i ,width))
-                             ;; Safe overlapping tail load: masks strictly to remaining [i..chunk-end)
-                             (when (< i chunk-end)
-                               (let* ((rem (- chunk-end i))
-                                      (tail-i (- chunk-end ,width))
-                                      (skip (- i tail-i))
-                                      (valid (1- (the (unsigned-byte 64) (ash 1 rem))))
-                                      (raw-m (%cr-match-mask ,kind (%load-8 in-sap tail-i)
-                                                             lo0-v span0-v lo1-v span1-v
-                                                             t0 t1 delim-v low high nibble zero-v))
-                                      (m (ash (the (unsigned-byte 64) raw-m) (- skip)))
-                                      (prev-m (logand (logior (ldb (byte ,wbits 0) (ash m 1)) in-run)
-                                                      valid))
-                                      (edges (logxor m prev-m)))
-                                 (declare (type (integer 1 ,(1- width)) rem skip)
-                                          (type fixnum tail-i)
-                                          (type (unsigned-byte 64) valid raw-m m prev-m edges))
-                                 (when (plusp edges)
-                                   (step-edges i edges))
-                                 (setf i chunk-end))))))))
-                  ;; Scalar loop (runs on tail if non-SIMD, or chunks < width)
-                  (loop while (< i chunk-end)
-                        for b of-type (unsigned-byte 8) = (sb-sys:sap-ref-8 in-sap i)
-                        for hit of-type bit = (if (%cr-scalar-match-p
-                                                   ,kind b lo0 hi0 lo1 hi1 b0 b1 delim
-                                                   (the (simple-array (unsigned-byte 8) (128)) wide))
-                                                  1 0)
-                        do (when (/= hit in-run)
-                             (if (zerop in-run)
-                                 (progn
-                                   (copy-gap cursor i)
-                                   (setf run-start i
-                                         in-run 1))
-                                 (progn
-                                   (emit-match run-start i)
-                                   (setf cursor i
-                                         in-run 0))))
-                           (incf i))
-                  ;; Unified epilogue: flush trailing open run or untouched suffix
-                  (cond
-                    ((= in-run 1)
-                     (emit-match run-start chunk-end)
-                     ,@(when fast-out `((setf (slab-len slab) out-pos))))
-                    ((= cursor chunk-start)
-                     (slab-set-passthrough slab in-sap chunk-start chunk-end))
-                    (t
-                     (copy-gap cursor chunk-end)
-                     ,@(when fast-out `((setf (slab-len slab) out-pos)))))))))
-
-         (dispatch-fused (rep-mode)
-           `(ecase (cr-kind cr)
-              (:range      (gen-fused-global :range ,rep-mode))
-              (:range2     (gen-fused-global :range2 ,rep-mode))
-              (:pos-lut    (gen-fused-global :pos-lut ,rep-mode))
-              (:neg-bytes2 (gen-fused-global :neg-bytes2 ,rep-mode))
-              (:neg-range  (gen-fused-global :neg-range ,rep-mode))
-              (:neg-lut    (gen-fused-global :neg-lut ,rep-mode)))))
-
-      (cond
-        ((and global-p (not quiet-p))
-         (cond
-           ((and (not dynamic-rep-p) (= rep-len 0)) (dispatch-fused :empty))
-           ((and (not dynamic-rep-p) (= rep-len 1)) (dispatch-fused :byte))
-           (t                                        (dispatch-fused :general))))
-        ((and (not global-p) (not quiet-p))
-         (let ((pos chunk-start)
-               (cursor chunk-start))
-           (declare (type fixnum pos cursor))
-           (loop
-             (let ((hit (simd-find-charset-run-start-sap in-sap pos chunk-end cr)))
-               (declare (type fixnum hit))
-               (when (< hit 0)
-                 (if (= cursor chunk-start)
-                     (slab-set-passthrough slab in-sap chunk-start chunk-end)
-                     (slab-append-sap slab in-sap cursor chunk-end))
-                 (return))
-               (let* ((run-end (simd-find-charset-run-end-sap in-sap (1+ hit) chunk-end cr))
-                      (nl (simd-find-u8-sap-forward in-sap run-end chunk-end delim)))
-                 (declare (type fixnum run-end nl))
-                 (slab-append-sap slab in-sap cursor hit)
-                 (emit-rep-general hit run-end)
-                 (setf cursor run-end)
-                 (if (< nl 0)
-                     (progn
-                       (slab-append-sap slab in-sap cursor chunk-end)
-                       (return))
-                     (setf pos (1+ nl))))))))
-        (t
-         (loop with pos of-type fixnum = chunk-start
-               while (< pos chunk-end)
-               for hit of-type fixnum = (simd-find-charset-run-start-sap in-sap pos chunk-end cr)
-               while (>= hit 0)
-               do (let* ((prev-nl (simd-find-u8-sap-backward in-sap chunk-start hit delim))
-                         (line-start (if (< prev-nl 0) chunk-start (1+ prev-nl)))
-                         (run-end (simd-find-charset-run-end-sap in-sap (1+ hit) chunk-end cr))
-                         (nl (simd-find-u8-sap-forward in-sap run-end chunk-end delim))
-                         (line-content-end (if (< nl 0) chunk-end nl))
-                         (line-end (if (< nl 0) chunk-end (1+ nl)))
-                         (cursor run-end))
-                    (declare (type fixnum prev-nl line-start run-end nl
-                                   line-content-end line-end cursor))
-                    (slab-append-sap slab in-sap line-start hit)
-                    (emit-rep-general hit run-end)
-                    (when global-p
-                      (loop while (< cursor line-content-end)
-                            for next-hit of-type fixnum =
-                              (simd-find-charset-run-start-sap in-sap cursor line-content-end cr)
-                            while (>= next-hit 0)
-                            do (let ((next-end (simd-find-charset-run-end-sap
-                                                in-sap (1+ next-hit) line-content-end cr)))
-                                 (declare (type fixnum next-end))
-                                 (slab-append-sap slab in-sap cursor next-hit)
-                                 (emit-rep-general next-hit next-end)
-                                 (setf cursor next-end))))
-                    (slab-append-sap slab in-sap cursor line-end)
-                    (setf pos line-end))))))))
-
-(defmacro %utf8-copy-gap (rep-mode from to)
-  "Copy the input bytes FROM..TO, which no match covers, to the output of a
-UTF-8 syntax substitution.  With the REP-MODE :EMPTY or :BYTE the output goes
-to the buffer OUT-BUF at OUT-POS, and otherwise to the slab SLAB."
-  (if (member rep-mode '(:empty :byte))
-      `(let ((n (- ,to ,from)))
-         (declare (type fixnum n))
-         (cond
-           ((= n 1)
-            (setf (aref out-buf out-pos) (sb-sys:sap-ref-8 in-sap ,from))
-            (incf out-pos))
-           ((> n 1)
-            (sb-kernel:copy-ub8-from-system-area in-sap ,from out-buf out-pos
-                                                 n)
-            (incf out-pos n))))
-      `(slab-append-sap slab in-sap ,from ,to)))
+             (ignorable utf8 rep0 rep-ops lo0 span0 hi0 lo1 span1 hi1 b0 b1
+                        delim wide))
+    (cond
+      ((and global-p (not quiet-p))
+       (cond
+         ((and (not dynamic-rep-p) (= rep-len 0))
+          (%cr-dispatch-fused :empty))
+         ((and (not dynamic-rep-p) (= rep-len 1))
+          (%cr-dispatch-fused :byte))
+         (t
+          (%cr-dispatch-fused :general))))
+      ((and (not global-p) (not quiet-p))
+       (%cr-subst-first-in-lines))
+      (t
+       (%cr-subst-matching-lines)))))
 
 (defmacro %utf8-emit-match (rep-mode r-start r-end)
   "Write the replacement for the match R-START..R-END to the output of a UTF-8
@@ -792,29 +846,7 @@ SYNTAX-MODE: :WORD, :SPACE, :CLASSES by CLASS-MASK, or the others' negation."
     (:classes `(charset-in-classes-p class-mask ,cp))
     (:not-classes `(not (charset-in-classes-p class-mask ,cp)))))
 
-(defmacro %utf8-toggle-run (rep-mode pos)
-  "Start a run at POS if none is going, after copying the gap to it, and end
-the run there with its replacement if one is."
-  `(if (zerop in-run)
-       (progn
-         (%utf8-copy-gap ,rep-mode cursor ,pos)
-         (setf run-start ,pos
-               in-run 1))
-       (progn
-         (%utf8-emit-match ,rep-mode run-start ,pos)
-         (setf cursor ,pos
-               in-run 0))))
 
-(defmacro %utf8-step-edges (rep-mode base-pos edges-form)
-  "Toggle the run at each position of the bits set in EDGES-FORM, counted from
-BASE-POS."
-  `(let ((edges ,edges-form))
-     (declare (type (unsigned-byte 64) edges))
-     (loop while (plusp edges)
-           do (let ((p (+ ,base-pos (the (mod 64) (ftzcnt edges)))))
-                (declare (type fixnum p))
-                (%utf8-toggle-run ,rep-mode p)
-                (setf edges (logand edges (1- edges)))))))
 
 (defmacro %utf8-step-scalar-until (syntax-mode rep-mode stop-pos)
   "Advance I to STOP-POS one character at a time, toggling the run where a
@@ -830,7 +862,7 @@ other way round."
                                  1 0)))
                     (declare (type bit hit))
                     (when (/= hit in-run)
-                      (%utf8-toggle-run ,rep-mode i))
+                      (%run-toggle %utf8-emit-match ,rep-mode i))
                     (incf i))
                   (multiple-value-bind (cp next-i)
                       (utf8-decode-sap in-sap i chunk-end)
@@ -839,7 +871,7 @@ other way round."
                                    1 0)))
                       (declare (type bit hit))
                       (when (/= hit in-run)
-                        (%utf8-toggle-run ,rep-mode i)))
+                        (%run-toggle %utf8-emit-match ,rep-mode i)))
                     (setf i next-i))))))
 
 (defmacro %utf8-simd-loop (syntax-mode rep-mode)
@@ -868,7 +900,8 @@ not ASCII.  Nothing is generated where there are no vectors."
                               (declare (type (unsigned-byte ,wbits)
                                              m prev-m edges))
                               (when (plusp edges)
-                                (%utf8-step-edges ,rep-mode i edges))
+                                (%run-step-edges %utf8-emit-match ,rep-mode
+                                                 i edges))
                               (incf i ,width))
                             (let ((block-end (+ i ,width)))
                               (declare (type fixnum block-end))
@@ -879,33 +912,10 @@ not ASCII.  Nothing is generated where there are no vectors."
   "The substitution of the runs of SYNTAX-MODE over the chunk, with the
 replacement of REP-MODE, one of :EMPTY, :BYTE and :GENERAL.  With the first
 two the output is written to a buffer directly."
-  (let ((fast-out (member rep-mode '(:empty :byte))))
-    `(let ((i chunk-start)
-           (cursor chunk-start)
-           (run-start chunk-start)
-           (in-run 0)
-           ,@(when fast-out
-               `((out-pos (slab-len slab))
-                 (out-buf (progn
-                            (slab-ensure slab (- chunk-end chunk-start))
-                            (slab-buf slab))))))
-       (declare (type fixnum i cursor run-start)
-                (type bit in-run)
-                ,@(when fast-out
-                    `((type fixnum out-pos)
-                      (type ub8-vector out-buf)))
-                (ignorable run-start))
-       (%utf8-simd-loop ,syntax-mode ,rep-mode)
-       (%utf8-step-scalar-until ,syntax-mode ,rep-mode chunk-end)
-       (cond
-         ((= in-run 1)
-          (%utf8-emit-match ,rep-mode run-start chunk-end)
-          ,@(when fast-out `((setf (slab-len slab) out-pos))))
-         ((= cursor chunk-start)
-          (slab-set-passthrough slab in-sap chunk-start chunk-end))
-         (t
-          (%utf8-copy-gap ,rep-mode cursor chunk-end)
-          ,@(when fast-out `((setf (slab-len slab) out-pos))))))))
+  `(%with-run-state ,rep-mode
+     (%utf8-simd-loop ,syntax-mode ,rep-mode)
+     (%utf8-step-scalar-until ,syntax-mode ,rep-mode chunk-end)
+     (%run-finish %utf8-emit-match ,rep-mode)))
 
 (defmacro %utf8-dispatch-syntax (rep-mode)
   "Choose the loop for the syntax of the run CR by REP-MODE."
