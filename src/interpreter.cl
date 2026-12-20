@@ -288,6 +288,7 @@ its length, which are new if the text had to grow or shrink."
          (values pat-buf pat-len))
         (t
          (%y-utf8 (yspec-lut y-arg) (yspec-map-table y-arg) pat-buf pat-len))))
+
 (declaim (inline %emit-pat-slice))
 (defun %emit-pat-slice (slab buf start end delim-p delim)
   (declare (type out-slab slab)
