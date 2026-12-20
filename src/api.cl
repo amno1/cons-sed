@@ -56,75 +56,127 @@ Returns (VALUES VECTOR NIL) or (VALUES NIL ERRNO)."
         (decf pos (length (the ub8-vector chunk)))
         (replace all (the ub8-vector chunk) :start1 pos)))))
 
-(defun %process-fd-streaming-fast (spec in-fd out-fd &key unbuffered)
-  "Stream IN-FD through fast SUBST-SPEC in bounded chunks without full buffering.
-Returns (VALUES EXIT-STATUS KIND ERRNO)."
-  (declare (type subst-spec spec)
-           (type fixnum in-fd out-fd))
-  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
-  (let* ((read-sz (if unbuffered 4096 (* 256 1024)))
-         (delim (sspec-line-delim spec))
-         (buf (make-array (* 2 read-sz) :element-type '(unsigned-byte 8)))
-         (valid 0)
-         (slab (make-out-slab :buf (make-array (* 2 read-sz)
-                                               :element-type '(unsigned-byte 8))))
-         (regs (if (sspec-regex-p spec)
-                   (make-regexp-registers (sspec-regexp spec))
-                   (make-array 2 :element-type 'fixnum :initial-element -1))))
-    (declare (type fixnum valid))
-    (labels ((fail (kind errno)
-               (return-from %process-fd-streaming-fast
-                 (values +exit-fatal+ kind errno)))
-             (ensure-buf (need)
-               (when (> need (length buf))
-                 (let ((nb (make-array (max need (* 2 (length buf)))
-                                       :element-type '(unsigned-byte 8))))
-                   (when (plusp valid)
-                     (replace nb buf :end2 valid))
-                   (setf buf nb))))
-             (flush-slab ()
-               (let ((slen (slab-len slab)))
-                 (when (plusp slen)
-                   (sb-sys:with-pinned-objects ((slab-buf slab))
-                     (let ((werr (full-write out-fd
-                                             (sb-sys:vector-sap (slab-buf slab))
-                                             slen)))
-                       (when werr (fail :write werr))))
-                   (setf (slab-len slab) 0))))
-             (read-more ()
-               (ensure-buf (+ valid read-sz))
-               (sb-sys:with-pinned-objects (buf)
-                 (%read in-fd (sb-sys:sap+ (sb-sys:vector-sap buf) valid)
-                        read-sz)))
-             (last-delim ()
-               (sb-sys:with-pinned-objects (buf)
-                 (simd-find-u8-sap-backward (sb-sys:vector-sap buf) 0 valid
-                                            delim)))
-             (process (end)
-               (sb-sys:with-pinned-objects (buf)
-                 (sed-subst-chunk spec (sb-sys:vector-sap buf) 0 end slab regs))
-               (flush-slab))
-             (drop-prefix (prefix)
-               (let ((rem (- valid prefix)))
-                 (when (plusp rem)
-                   (replace buf buf :start2 prefix :end2 valid))
-                 (setf valid rem))))
-      (declare (inline fail flush-slab read-more last-delim process drop-prefix))
-      (loop for n = (read-more) do
-        (cond
-          ((> n 0)
-           (incf valid n)
-           (let ((prefix (1+ (last-delim))))
-             (when (plusp prefix)
-               (process prefix)
-               (drop-prefix prefix))))
-          ((= n 0)
-           (when (plusp valid)
-             (process valid))
-           (return (values 0 nil nil)))
-          ((/= (errno) sb-posix:eintr)
-           (fail :read (errno))))))))
+(defstruct (fast-stream (:conc-name fstream-) (:copier nil))
+  "The state of %PROCESS-FD-STREAMING-FAST: a buffer of the bytes read, how
+many of them are valid, and the slab that holds what is written."
+  (buf nil :type ub8-vector)
+  (valid 0 :type fixnum)
+  (slab nil :type out-slab))
 
+(declaim (inline %fstream-read))
+(defun %fstream-read (fs in-fd read-size)
+  "Read up to READ-SIZE bytes from IN-FD into the buffer of FS, after the valid
+ones, which makes room for them.  Return what %READ returns."
+  (declare (type fast-stream fs)
+           (type fixnum in-fd read-size)
+           ;; a SAP is boxed to read into the buffer
+           (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (let ((need (+ (fstream-valid fs) read-size))
+        (buf (fstream-buf fs)))
+    (when (> need (length buf))
+      (let ((new (make-array (max need (* 2 (length buf)))
+                             :element-type '(unsigned-byte 8))))
+        (when (plusp (fstream-valid fs))
+          (replace new buf :end2 (fstream-valid fs)))
+        (setf (fstream-buf fs) new
+              buf new)))
+    (sb-sys:with-pinned-objects (buf)
+      (%read in-fd (sb-sys:sap+ (sb-sys:vector-sap buf) (fstream-valid fs))
+             read-size))))
+
+(declaim (inline %fstream-last-delim))
+(defun %fstream-last-delim (fs delim)
+  "The position of the last DELIM byte among the valid ones of FS, or -1."
+  (declare (type fast-stream fs)
+           ;; a SAP is boxed to search the buffer
+           (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (let ((buf (fstream-buf fs)))
+    (sb-sys:with-pinned-objects (buf)
+      (simd-find-u8-sap-backward (sb-sys:vector-sap buf) 0 (fstream-valid fs)
+                                 delim))))
+
+(declaim (inline %fstream-flush))
+(defun %fstream-flush (fs out-fd)
+  "Write what the slab of FS holds to OUT-FD, and empty it.  Return nil, or the
+errno of a failed write."
+  (declare (type fast-stream fs)
+           (type fixnum out-fd)
+           ;; a SAP is boxed to write the slab
+           (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (let* ((slab (fstream-slab fs))
+         (slen (slab-len slab)))
+    (when (plusp slen)
+      (let ((werr (sb-sys:with-pinned-objects ((slab-buf slab))
+                    (full-write out-fd (sb-sys:vector-sap (slab-buf slab))
+                                slen))))
+        (setf (slab-len slab) 0)
+        werr))))
+
+(declaim (inline %fstream-process))
+(defun %fstream-process (fs spec regs end out-fd)
+  "Run the substitution SPEC on the first END bytes of the buffer of FS, and
+write the result to OUT-FD.  REGS are the registers to match with.  Return nil,
+or the errno of a failed write."
+  (declare (type fast-stream fs)
+           (type fixnum end out-fd)
+           ;; a SAP is boxed to run the substitution on the buffer
+           (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (let ((buf (fstream-buf fs)))
+    (sb-sys:with-pinned-objects (buf)
+      (sed-subst-chunk spec (sb-sys:vector-sap buf) 0 end (fstream-slab fs)
+                       regs)))
+  (%fstream-flush fs out-fd))
+
+(declaim (inline %fstream-drop))
+(defun %fstream-drop (fs prefix)
+  "Remove the first PREFIX bytes from the valid ones of FS."
+  (declare (type fast-stream fs)
+           (type fixnum prefix))
+  (let ((rem (- (fstream-valid fs) prefix))
+        (buf (fstream-buf fs)))
+    (when (plusp rem)
+      (replace buf buf :start2 prefix :end2 (fstream-valid fs)))
+    (setf (fstream-valid fs) rem)))
+
+(defun %process-fd-streaming-fast (spec in-fd out-fd &key unbuffered)
+  "Stream IN-FD through the fast substitution SPEC in bounded chunks, without
+buffering all of it, and write the result to OUT-FD.  A true UNBUFFERED reads
+in small pieces.  Return the exit status, and after a failure the kind of it,
+:READ or :WRITE, and the errno."
+  (declare (type subst-spec spec)
+           (type fixnum in-fd out-fd)
+           (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (loop with read-size of-type fixnum = (if unbuffered 4096 (* 256 1024))
+        with delim = (sspec-line-delim spec)
+        with fs = (make-fast-stream
+                   :buf (make-array (* 2 read-size)
+                                    :element-type '(unsigned-byte 8))
+                   :slab (make-out-slab
+                          :buf (make-array (* 2 read-size)
+                                           :element-type '(unsigned-byte 8))))
+        with regs = (if (sspec-regex-p spec)
+                        (make-regexp-registers (sspec-regexp spec))
+                        (make-array 2 :element-type 'fixnum
+                                      :initial-element -1))
+        for n of-type fixnum = (%fstream-read fs in-fd read-size)
+        do (cond
+             ((> n 0)
+              (incf (fstream-valid fs) n)
+              (let ((prefix (1+ (%fstream-last-delim fs delim))))
+                (when (plusp prefix)
+                  (let ((werr (%fstream-process fs spec regs prefix out-fd)))
+                    (when werr
+                      (return (values +exit-fatal+ :write werr))))
+                  (%fstream-drop fs prefix))))
+             ((= n 0)
+              (when (plusp (fstream-valid fs))
+                (let ((werr (%fstream-process fs spec regs (fstream-valid fs)
+                                              out-fd)))
+                  (when werr
+                    (return (values +exit-fatal+ :write werr)))))
+              (return (values 0 nil nil)))
+             ((/= (errno) sb-posix:eintr)
+              (return (values +exit-fatal+ :read (errno)))))))
 (defun dispatch-program (program sap len out-fd
                         &key (threads (min 8 (ncpus)))
                              state (last-file-p t)
