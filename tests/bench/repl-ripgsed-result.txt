@@ -4,21 +4,21 @@ NOTE: cons-sed runs in-process (zero startup); ripgsed runs as a subprocess.
       For apples-to-apples cold CLI comparison, use tests/bench/3x3-ripgsed.lisp.
 
 case                         rgs-1t    rgs       cons-1t   cons      1t/rgs1t  cons/rgs 
-s/a/X/g          16M sparse      479.2    1210.2   26651.7   24314.8    55.61x    20.09x
-s/a/X/g          16M dense       380.1    1220.2   26886.6   25831.0    70.73x    21.17x
-s/a/X/gI         16M dense       151.8     645.8   25516.7   22951.0   168.10x    35.54x
-s/foobar/QUX/g   16M sparse      880.2    1640.8   18059.4   16644.1    20.52x    10.14x
-s/foobar/QUX/g   16M dense       884.2    1823.2   14357.9   21676.0    16.24x    11.89x
--E s/alt/HIT/g   16M sparse      333.9    1168.3   13294.1   14627.0    39.82x    12.52x
--E s/[a-z]+/Z/g  16M dense       263.8    1280.4   26255.4   23237.1    99.55x    18.15x
--E s/[a-zA-Z]+/Z 16M dense       308.8    1252.0   19599.6   19395.6    63.46x    15.49x
--E s/[^f]+/Z/g   16M dense       171.5     887.1    3982.7   13336.4    23.23x    15.03x
--E s/\s+/ /g     16M dense       386.1    1195.4   25153.2   21050.5    65.15x    17.61x
--E s/\w+/W/g     16M dense       296.6    1111.2   17467.2   20422.7    58.90x    18.38x
--E s/foobar$/E   16M sparse      846.3    1833.5   24297.2   81641.0    28.71x    44.53x
--E s/.*/\U&/    16M dense        169.5     821.8   22904.0   17867.1   135.16x    21.74x
-y/a-z/A-Z/       16M dense      1026.3    1866.2   24947.5   24966.1    24.31x    13.38x
--n /foobar/p     16M sparse      948.2    2263.2   19878.2   63913.2    20.96x    28.24x
--n 1~2p          16M sparse     1718.2    2242.5   13153.4   13678.9     7.66x     6.10x
+s/a/X/g          16M sparse      359.4     908.8   17905.2   18798.0    49.83x    20.69x
+s/a/X/g          16M dense       337.7     958.4   21564.5   19497.1    63.86x    20.34x
+s/a/X/gI         16M dense       126.7     525.9   20360.7   18216.3   160.66x    34.64x
+s/foobar/QUX/g   16M sparse      745.7    1149.4   12048.3   17962.8    16.16x    15.63x
+s/foobar/QUX/g   16M dense       715.1    1168.4   11671.1   17632.4    16.32x    15.09x
+-E s/alt/HIT/g   16M sparse      290.1     923.6    9157.9   12690.8    31.56x    13.74x
+-E s/[a-z]+/Z/g  16M dense       251.3     861.7   21413.2   16946.7    85.20x    19.67x
+-E s/[a-zA-Z]+/Z 16M dense       261.6     901.4   14827.4   16718.7    56.68x    18.55x
+-E s/[^f]+/Z/g   16M dense       158.3     607.1    3266.3   10947.6    20.63x    18.03x
+-E s/\s+/ /g     16M dense       297.7     906.7   16938.1   17102.2    56.90x    18.86x
+-E s/\w+/W/g     16M dense       254.0     873.6   13814.1   16904.0    54.38x    19.35x
+-E s/foobar$/E   16M sparse      809.4    1105.5   14939.6   37035.8    18.46x    33.50x
+-E s/.*/\U&/    16M dense        144.4     526.3   24157.3   17982.0   167.35x    34.17x
+y/a-z/A-Z/       16M dense       834.1    1248.7   22519.8   18978.8    27.00x    15.20x
+-n /foobar/p     16M sparse      785.3    1305.9   18978.8   47527.5    24.17x    36.39x
+-n 1~2p          16M sparse     1137.1    1339.9    9078.6   11467.7     7.98x     8.56x
 
-geomean (16 cases)                                                      41.41x    17.39x
+geomean (16 cases)                                                      38.26x    19.92x

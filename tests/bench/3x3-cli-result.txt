@@ -6,20 +6,20 @@ avx512: /home/arthur/repos/cl/cons-sed/bin/sed
 locale: LC_ALL=C
 
 case                           gnu      scalar   swar     avx512   a512/gnu swar/sc  a512/sw  spread%
-s/a/X/g          128M sparse      339.2   5194.8  13294.0  15987.9   47.13x    2.56x    1.20x   22.5
-s/foobar/QUX/g   128M sparse      863.1   4825.0  13672.1  15991.5   18.53x    2.83x    1.17x   22.4
-s/foobar/QUX/g   128M dense       705.3   4759.5  11919.8  12859.8   18.23x    2.50x    1.08x   20.6
--E s/alt/HIT/g   128M sparse      639.7   3356.6   3528.5  13453.9   21.03x    1.05x    3.81x   13.7
--E s/[a-z]+/Z/g  128M dense       331.4   5343.7  15194.7  18861.2   56.91x    2.84x    1.24x   13.3
--E s/\s+/ /g     128M dense      1564.1   5769.9  11585.5  16270.7   10.40x    2.01x    1.40x   23.0
--E s/\w+/W/g     128M dense       335.0   5845.4  11194.1  16003.4   47.77x    1.92x    1.43x   15.3
--E s/foobar$/E   128M sparse      866.0   7945.7  16635.6  18216.1   21.03x    2.09x    1.10x   25.1
--E s/.*/\U&/    128M dense         71.7   7030.0  11647.8  15853.7  221.24x    1.66x    1.36x    9.0
--n /foobar/p     128M sparse      982.9   3999.9  12949.1  19673.9   20.02x    3.24x    1.52x   22.5
-y/a-z/A-Z/       128M dense      1605.1   6962.6  12371.4  16018.4    9.98x    1.78x    1.29x   19.3
--n 1,1000p       128M sparse     4102.3  36403.9  37648.0  34159.6    8.33x    1.03x    0.91x   27.7
+s/a/X/g          128M sparse      280.4   4293.2  11510.9  12745.1   45.45x    2.68x    1.11x   15.9
+s/foobar/QUX/g   128M sparse      708.4   4449.3  11136.7  12921.8   18.24x    2.50x    1.16x   15.7
+s/foobar/QUX/g   128M dense       575.6   3837.5   9957.5  10779.7   18.73x    2.59x    1.08x   22.2
+-E s/alt/HIT/g   128M sparse      524.9   2351.9   3777.2  11935.8   22.74x    1.61x    3.16x   15.3
+-E s/[a-z]+/Z/g  128M dense       275.2   4906.9  10826.6  13980.8   50.80x    2.21x    1.29x   23.5
+-E s/\s+/ /g     128M dense      1310.6   5908.8   9329.0  13835.4   10.56x    1.58x    1.48x   14.4
+-E s/\w+/W/g     128M dense       276.3   6249.7   7728.4  14318.2   51.83x    1.24x    1.85x   15.7
+-E s/foobar$/E   128M sparse      705.6   7010.2  11556.5  14048.1   19.91x    1.65x    1.22x   21.5
+-E s/.*/\U&/    128M dense         59.4   6236.9   9777.7  12916.7  217.45x    1.57x    1.32x   21.6
+-n /foobar/p     128M sparse      803.9   3405.7   8559.2  16436.5   20.45x    2.51x    1.92x   11.5
+y/a-z/A-Z/       128M dense      1340.6   5859.6  10828.3  13811.3   10.30x    1.85x    1.28x   15.3
+-n 1,1000p       128M sparse     3439.6  28931.5  29407.6  27823.4    8.09x    1.02x    0.95x   23.9
 
-geomean (all 12)                                                     25.43x    2.01x    1.36x
+geomean (all 12)                                                     25.41x    1.84x    1.40x
 
 a512/gnu = avx512 / gnu; swar/sc = swar / scalar; a512/sw = avx512 / swar.
 spread%  = largest difference between 3 set bests relative to median.
