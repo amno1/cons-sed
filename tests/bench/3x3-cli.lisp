@@ -1,22 +1,21 @@
 ;;;; sed/tests/bench/3x3-cli.lisp -- 3x3 CLI benchmark comparing GNU sed,
-;;;; compiled generic scalar sed (CONS_RE_NO_SIMD=1), and AVX-512 sed.
+;;;; scalar (CONS_RE_SIMD=scalar), SWAR (CONS_RE_SIMD=swar), and AVX-512 sed.
 ;;;;
 ;;;; Protocol:
 ;;;;   - 3 sets x 3 runs; keep best MB/s per set; report median of 3 set bests.
-;;;;   - Rotate contender order by (mod (+ set run) 3) per run.
+;;;;   - Rotate contender order by (mod (+ set run) N) per run.
 ;;;;   - Verify exact md5sum stdout parity across all contenders.
 ;;;;
 ;;;; Environment:
-;;;;   SED_BIN      path to bin/sed (default: ../../bin/sed)
-;;;;   GENERIC_BIN  path to CONS_RE_NO_SIMD=1 bin/sed-generic (default: ../../bin/sed-generic)
-;;;;   GNU_SED      path to GNU sed (default: /usr/bin/sed)
-;;;;   LC_ALL       locale (default: C)
-;;;;   ROUNDS       timed invocations per worker pass (default: 3)
-;;;;   ONLY         optional substring filter on case names
-;;;;   CPU          optional core pin for taskset -c $CPU
+;;;;   SED_BIN  path to bin/sed (default: ../../bin/sed)
+;;;;   GNU_SED  path to GNU sed (default: /usr/bin/sed)
+;;;;   LC_ALL   locale (default: C)
+;;;;   ROUNDS   timed invocations per worker pass (default: 3)
+;;;;   ONLY     optional substring filter on case names
+;;;;   CPU      optional core pin for taskset -c $CPU
 ;;;;
 ;;;; Usage:
-;;;;   sbcl --script sed/tests/bench/3x3-cli.lisp [OUTPUT-FILE]
+;;;;   sbcl --script tests/bench/3x3-cli.lisp [OUTPUT-FILE]
 
 (defparameter *sets* 3)
 (defparameter *runs* 3)
@@ -28,16 +27,14 @@
 (defparameter *sed-bin*
   (or (sb-ext:posix-getenv "SED_BIN")
       (namestring (truename (merge-pathnames "../../bin/sed" *here*)))))
-(defparameter *generic-bin*
-  (or (sb-ext:posix-getenv "GENERIC_BIN")
-      (namestring (merge-pathnames "../../bin/sed-generic" *here*))))
 (defparameter *gnu-sed* (or (sb-ext:posix-getenv "GNU_SED") "/usr/bin/sed"))
 (defparameter *locale* (or (sb-ext:posix-getenv "LC_ALL") "C"))
 
 (defparameter *impls*
-  '((:gnu     "gnu")
-    (:generic "generic")
-    (:avx512  "avx512")))
+  '((:gnu    "gnu")
+    (:scalar "scalar")
+    (:swar   "swar")
+    (:avx512 "avx512")))
 
 (defun split-tabs (line)
   (loop with start = 0
@@ -63,7 +60,6 @@
                              "--load" (concatenate 'string *here* "3x3-cli-worker.lisp"))))
          (env (clean-env (list (cons "IMPL" (format nil "~(~a~)" impl-key))
                                (cons "SED_BIN" *sed-bin*)
-                               (cons "GENERIC_BIN" *generic-bin*)
                                (cons "GNU_SED" *gnu-sed*)
                                (cons "LC_ALL" *locale*))))
          (errors (make-string-output-stream))
@@ -88,6 +84,10 @@
 
 (defun median (numbers)
   (nth (floor (length numbers) 2) (sort (copy-list numbers) #'<)))
+
+(defun geomean (ratios)
+  (exp (/ (reduce #'+ (mapcar (lambda (x) (log (max 1d-9 (float x 1d0)))) ratios))
+          (max 1 (length ratios)))))
 
 (defun check-sums (table sums)
   (maphash (lambda (name result)
@@ -141,12 +141,29 @@
 
 (defun case-line (set-bests name)
   (multiple-value-bind (gnu gnu-sp) (median-and-spread set-bests :gnu name)
-    (multiple-value-bind (gen gen-sp) (median-and-spread set-bests :generic name)
-      (multiple-value-bind (a512 a512-sp) (median-and-spread set-bests :avx512 name)
-        (format nil "~32a ~9,1f ~9,1f ~9,1f ~8,2fx ~8,2fx ~7,1f"
-                name gnu gen a512
-                (/ a512 (max 1d-9 gnu)) (/ a512 (max 1d-9 gen))
-                (max gnu-sp gen-sp a512-sp))))))
+    (multiple-value-bind (sc sc-sp) (median-and-spread set-bests :scalar name)
+      (multiple-value-bind (sw sw-sp) (median-and-spread set-bests :swar name)
+        (multiple-value-bind (a512 a512-sp) (median-and-spread set-bests :avx512 name)
+          (format nil "~30a ~8,1f ~8,1f ~8,1f ~8,1f ~7,2fx ~7,2fx ~7,2fx ~6,1f"
+                  name gnu sc sw a512
+                  (/ a512 (max 1d-9 gnu))
+                  (/ sw (max 1d-9 sc))
+                  (/ a512 (max 1d-9 sw))
+                  (max gnu-sp sc-sp sw-sp a512-sp)))))))
+
+(defun geomean-line (label set-bests names)
+  (let ((r-gnu '()) (r-sw-sc '()) (r-a512-sw '()))
+    (dolist (name names)
+      (let ((gnu  (median-and-spread set-bests :gnu name))
+            (sc   (median-and-spread set-bests :scalar name))
+            (sw   (median-and-spread set-bests :swar name))
+            (a512 (median-and-spread set-bests :avx512 name)))
+        (push (/ a512 (max 1d-9 gnu)) r-gnu)
+        (push (/ sw (max 1d-9 sc)) r-sw-sc)
+        (push (/ a512 (max 1d-9 sw)) r-a512-sw)))
+    (format nil "~30a ~8a ~8a ~8a ~8a ~7,2fx ~7,2fx ~7,2fx"
+            label "" "" "" ""
+            (geomean r-gnu) (geomean r-sw-sc) (geomean r-a512-sw))))
 
 (defun gnu-version-line ()
   (let ((out (with-output-to-string (s)
@@ -165,27 +182,44 @@
                                      (subseq line (1+ (position #\: line)))))))
       "unknown CPU"))
 
+(defun cpu-governor-line ()
+  (or (ignore-errors
+       (with-open-file (s "/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
+         (string-trim '(#\Space #\Tab #\Newline) (read-line s nil ""))))
+      "unknown"))
+
 (defun report-lines (set-bests names)
   (list*
    "sed CLI throughput, 3 sets x 3 runs: median of per-set best (MB/s = 10^6 bytes/s)"
-   (format nil "gnu:     ~a (~a)" *gnu-sed* (gnu-version-line))
-   (format nil "generic: ~a (compiled with CONS_RE_NO_SIMD=1)" *generic-bin*)
-   (format nil "avx512:  ~a" *sed-bin*)
-   (format nil "locale:  LC_ALL=~a" *locale*)
+   (format nil "gnu:    ~a (~a)" *gnu-sed* (gnu-version-line))
+   (format nil "scalar: ~a (CONS_RE_SIMD=scalar)" *sed-bin*)
+   (format nil "swar:   ~a (CONS_RE_SIMD=swar)" *sed-bin*)
+   (format nil "avx512: ~a" *sed-bin*)
+   (format nil "locale: LC_ALL=~a" *locale*)
    ""
-   (format nil "~32a ~9a ~9a ~9a ~9a ~9a ~7a"
-           "case" "gnu" "generic" "avx512" "a512/gnu" "a512/gen" "spread%")
+   (format nil "~30a ~8a ~8a ~8a ~8a ~8a ~8a ~8a ~7a"
+           "case" "gnu" "scalar" "swar" "avx512"
+           "a512/gnu" "swar/sc" "a512/sw" "spread%")
    (append
     (mapcar (lambda (name) (case-line set-bests name)) names)
+    (list "")
+    (when names
+      (list (geomean-line (format nil "geomean (all ~d)" (length names))
+                          set-bests names)))
     (list
      ""
-     "a512/gnu = avx512 / gnu; a512/gen = avx512 / generic (above 1: faster)."
+     "a512/gnu = avx512 / gnu; swar/sc = swar / scalar; a512/sw = avx512 / swar."
      "spread%  = largest difference between 3 set bests relative to median."
      ""
-     "--------------------------------------------------------------------------------------"
-     (format nil "CPU: ~a" (machine-cpu-line))
-     "Cache: warm OS page cache, output redirected to /dev/null; md5sum verified."
-     "--------------------------------------------------------------------------------------"))))
+     "------------------------------------------------------------------------------------------------"
+     "BENCHMARK LIMITS (read before citing any ratio):"
+     (format nil "  * CPU: ~a (governor: ~a, pin: ~a)"
+             (machine-cpu-line) (cpu-governor-line)
+             (or (sb-ext:posix-getenv "CPU") "none"))
+     "  * Measurement: full cold CLI subprocess wall time (includes SBCL image startup"
+     "    vs ~0.4 ms for GNU sed, which compresses ratios on fast runs)."
+     "  * Cache: warm OS page cache, output redirected to /dev/null; md5sum verified."
+     "------------------------------------------------------------------------------------------------"))))
 
 (defun main (out-file)
   (multiple-value-bind (set-bests names) (measure)

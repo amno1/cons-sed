@@ -1,16 +1,15 @@
 ;;;; sed/tests/bench/3x3-cli-worker.lisp -- worker pass for 3x3-cli.lisp.
 ;;;;
-;;;; Runs every benchmark case with one contender binary and prints:
+;;;; Runs every benchmark case with one contender binary/tier and prints:
 ;;;;   case<TAB>MB/s<TAB>md5
 ;;;;
 ;;;; Environment:
-;;;;   IMPL        gnu | generic | avx512
-;;;;   SED_BIN     path to AVX-512 bin/sed
-;;;;   GENERIC_BIN path to CONS_RE_NO_SIMD=1 bin/sed-generic
-;;;;   GNU_SED     path to GNU sed (default: /usr/bin/sed)
-;;;;   LC_ALL      locale (default: C)
-;;;;   ROUNDS      timed invocations per case per worker pass (default: 3)
-;;;;   ONLY        optional substring filter on case names
+;;;;   IMPL     gnu | scalar | swar | avx512
+;;;;   SED_BIN  path to bin/sed
+;;;;   GNU_SED  path to GNU sed (default: /usr/bin/sed)
+;;;;   LC_ALL   locale (default: C)
+;;;;   ROUNDS   timed invocations per case per worker pass (default: 3)
+;;;;   ONLY     optional substring filter on case names
 
 (require :sb-posix)
 
@@ -20,50 +19,53 @@
 (defvar *sed-bin*
   (or (sb-ext:posix-getenv "SED_BIN")
       (namestring (truename (merge-pathnames "../../bin/sed" *here*)))))
-(defvar *generic-bin*
-  (or (sb-ext:posix-getenv "GENERIC_BIN")
-      (namestring (merge-pathnames "../../bin/sed-generic" *here*))))
 (defvar *gnu-sed* (or (sb-ext:posix-getenv "GNU_SED") "/usr/bin/sed"))
 (defvar *locale* (or (sb-ext:posix-getenv "LC_ALL") "C"))
 (defvar *rounds* (parse-integer (or (sb-ext:posix-getenv "ROUNDS") "3")))
 
 ;; (case-label flags-list data-file input-bytes)
 (defparameter *cases*
-  '(("s/a/X/g          128MiB sparse" ("s/a/X/g")               "lines-128m-sparse.txt" 134217728)
-    ("s/foobar/QUX/g   128MiB sparse" ("s/foobar/QUX/g")          "lines-128m-sparse.txt" 134217728)
-    ("s/foobar/QUX/g   128MiB dense"  ("s/foobar/QUX/g")          "lines-128m-dense.txt"  134217728)
-    ("-E s/alt/HIT/g   128MiB sparse" ("-E" "s/foo|bar|baz/HIT/g") "lines-128m-sparse.txt" 134217728)
-    ("-E s/[a-z]+/Z/g  128MiB dense"  ("-E" "s/[a-z]+/Z/g")       "lines-128m-dense.txt"  134217728)
-    ("-n /foobar/p     128MiB sparse" ("-n" "/foobar/p")          "lines-128m-sparse.txt" 134217728)
-    ("y/a-z/A-Z/       128MiB dense"  ("y/abcdefghijklmnopqrstuvwxyz/ABCDEFGHIJKLMNOPQRSTUVWXYZ/")
-                                                                   "lines-128m-dense.txt"  134217728)
-    ("-n 1,1000p       128MiB sparse" ("-n" "1,1000p")            "lines-128m-sparse.txt" 134217728)))
+  '(("s/a/X/g          128M sparse" ("s/a/X/g")                "lines-128m-sparse.txt" 134217728)
+    ("s/foobar/QUX/g   128M sparse" ("s/foobar/QUX/g")           "lines-128m-sparse.txt" 134217728)
+    ("s/foobar/QUX/g   128M dense"  ("s/foobar/QUX/g")           "lines-128m-dense.txt"  134217728)
+    ("-E s/alt/HIT/g   128M sparse" ("-E" "s/foo|bar|baz/HIT/g") "lines-128m-sparse.txt" 134217728)
+    ("-E s/[a-z]+/Z/g  128M dense"  ("-E" "s/[a-z]+/Z/g")        "lines-128m-dense.txt"  134217728)
+    ("-E s/\\s+/ /g     128M dense" ("-E" "s/\\s+/ /g")          "lines-128m-dense.txt"  134217728)
+    ("-E s/\\w+/W/g     128M dense" ("-E" "s/\\w+/W/g")          "lines-128m-dense.txt"  134217728)
+    ("-E s/foobar$/E   128M sparse" ("-E" "s/foobar$/E/")        "lines-128m-sparse.txt" 134217728)
+    ("-E s/.*/\\U&/    128M dense"  ("-E" "s/.*/\\U&/")          "lines-128m-dense.txt"  134217728)
+    ("-n /foobar/p     128M sparse" ("-n" "/foobar/p")           "lines-128m-sparse.txt" 134217728)
+    ("y/a-z/A-Z/       128M dense"  ("y/abcdefghijklmnopqrstuvwxyz/ABCDEFGHIJKLMNOPQRSTUVWXYZ/")
+                                                                  "lines-128m-dense.txt"  134217728)
+    ("-n 1,1000p       128M sparse" ("-n" "1,1000p")             "lines-128m-sparse.txt" 134217728)))
 
 (defun now ()
   (multiple-value-bind (sec usec) (sb-ext:get-time-of-day)
     (+ sec (/ usec 1d6))))
 
-(defun clean-env (overrides)
-  (let* ((prefixes (mapcar (lambda (kv)
-                             (concatenate 'string (car kv) "="))
-                           overrides))
-         (kept (remove-if (lambda (entry)
-                            (some (lambda (pfx) (eql 0 (search pfx entry))) prefixes))
-                          (sb-ext:posix-environ))))
-    (append (mapcar (lambda (kv) (format nil "~a=~a" (car kv) (cdr kv))) overrides)
-            kept)))
-
 (defun impl-binary-and-env ()
-  (let ((env (clean-env (list (cons "LC_ALL" *locale*)
-                              (cons "LANG" *locale*)))))
+  (let* ((base (remove-if (lambda (entry)
+                            (or (eql 0 (search "CONS_RE_NO_SIMD=" entry))
+                                (eql 0 (search "CONS_RE_SIMD=" entry))))
+                          (sb-ext:posix-environ)))
+         (env (let* ((overrides (list (cons "LC_ALL" *locale*)
+                                      (cons "LANG" *locale*)))
+                     (prefixes (mapcar (lambda (kv) (concatenate 'string (car kv) "="))
+                                       overrides))
+                     (kept (remove-if (lambda (entry)
+                                        (some (lambda (pfx) (eql 0 (search pfx entry)))
+                                              prefixes))
+                                      base)))
+                (append (mapcar (lambda (kv) (format nil "~a=~a" (car kv) (cdr kv)))
+                                overrides)
+                        kept))))
     (cond
       ((string= *impl* "gnu")
        (values *gnu-sed* env))
-      ((string= *impl* "generic")
-       (unless (probe-file *generic-bin*)
-         (error "Missing scalar binary ~a (run `make -C sed generic' or set GENERIC_BIN)"
-                *generic-bin*))
-       (values *generic-bin* env))
+      ((string= *impl* "scalar")
+       (values *sed-bin* (cons "CONS_RE_SIMD=scalar" env)))
+      ((string= *impl* "swar")
+       (values *sed-bin* (cons "CONS_RE_SIMD=swar" env)))
       ((string= *impl* "avx512")
        (values *sed-bin* env))
       (t (error "Unknown IMPL: ~a" *impl*)))))
