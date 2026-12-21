@@ -24,6 +24,9 @@
 
 ;;; Code:
 
+;; todo: when simplifying functions below, check if you can reuse code from
+;; conslib so we don't repeat ourselves
+
 (in-package :sed.driver)
 
 (declaim (optimize (speed 3) (safety 1)))
