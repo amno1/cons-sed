@@ -1,0 +1,33 @@
+sed CLI throughput, 3 sets x 3 runs: median of per-set best (MB/s = 10^6 bytes/s)
+gnu:    /usr/bin/sed (/usr/bin/sed (GNU sed) 4.10)
+scalar: /home/arthur/repos/cl/cons-sed/bin/sed (CONS_RE_SIMD=scalar)
+swar:   /home/arthur/repos/cl/cons-sed/bin/sed (CONS_RE_SIMD=swar)
+avx512: /home/arthur/repos/cl/cons-sed/bin/sed
+locale: LC_ALL=C
+
+case                           gnu      scalar   swar     avx512   a512/gnu swar/sc  a512/sw  spread%
+s/a/X/g          128M sparse      339.2   5194.8  13294.0  15987.9   47.13x    2.56x    1.20x   22.5
+s/foobar/QUX/g   128M sparse      863.1   4825.0  13672.1  15991.5   18.53x    2.83x    1.17x   22.4
+s/foobar/QUX/g   128M dense       705.3   4759.5  11919.8  12859.8   18.23x    2.50x    1.08x   20.6
+-E s/alt/HIT/g   128M sparse      639.7   3356.6   3528.5  13453.9   21.03x    1.05x    3.81x   13.7
+-E s/[a-z]+/Z/g  128M dense       331.4   5343.7  15194.7  18861.2   56.91x    2.84x    1.24x   13.3
+-E s/\s+/ /g     128M dense      1564.1   5769.9  11585.5  16270.7   10.40x    2.01x    1.40x   23.0
+-E s/\w+/W/g     128M dense       335.0   5845.4  11194.1  16003.4   47.77x    1.92x    1.43x   15.3
+-E s/foobar$/E   128M sparse      866.0   7945.7  16635.6  18216.1   21.03x    2.09x    1.10x   25.1
+-E s/.*/\U&/    128M dense         71.7   7030.0  11647.8  15853.7  221.24x    1.66x    1.36x    9.0
+-n /foobar/p     128M sparse      982.9   3999.9  12949.1  19673.9   20.02x    3.24x    1.52x   22.5
+y/a-z/A-Z/       128M dense      1605.1   6962.6  12371.4  16018.4    9.98x    1.78x    1.29x   19.3
+-n 1,1000p       128M sparse     4102.3  36403.9  37648.0  34159.6    8.33x    1.03x    0.91x   27.7
+
+geomean (all 12)                                                     25.43x    2.01x    1.36x
+
+a512/gnu = avx512 / gnu; swar/sc = swar / scalar; a512/sw = avx512 / swar.
+spread%  = largest difference between 3 set bests relative to median.
+
+------------------------------------------------------------------------------------------------
+BENCHMARK LIMITS (read before citing any ratio):
+  * CPU: AMD Ryzen AI 9 365 w/ Radeon 880M (governor: powersave, pin: none)
+  * Measurement: full cold CLI subprocess wall time (includes SBCL image startup
+    vs ~0.4 ms for GNU sed, which compresses ratios on fast runs).
+  * Cache: warm OS page cache, output redirected to /dev/null; md5sum verified.
+------------------------------------------------------------------------------------------------

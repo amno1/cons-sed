@@ -1,0 +1,35 @@
+sed vs ripgsed CLI, 3 sets x 3 runs: median of per-set best (MB/s = 10^6 bytes/s)
+gnu:     /usr/bin/sed (/usr/bin/sed (GNU sed) 4.10)
+rgs-1t:  /home/arthur/repos/sed/ripgsed/target/release/ripgsed (RIPGSED_JOBS=1, ripgsed 0.2.2)
+rgs:     /home/arthur/repos/sed/ripgsed/target/release/ripgsed (ripgsed 0.2.2)
+cons-1t: /home/arthur/repos/cl/cons-sed/bin/sed (SED_THREADS=1)
+cons:    /home/arthur/repos/cl/cons-sed/bin/sed
+locale:  LC_ALL=C
+
+case                           gnu      rgs-1t   rgs      cons-1t  cons     cons/rgs 1t/rgs1t cons/gnu spread%
+s/a/X/g          128M sparse      335.0    553.4   3162.8  13085.5  16325.9    5.16x   23.65x   48.73x   11.2
+s/foobar/QUX/g   128M sparse      855.2   1369.8   5223.3  10371.6  14218.1    2.72x    7.57x   16.62x   10.9
+s/foobar/QUX/g   128M dense       691.6   1253.7   4823.6   8152.2  14475.8    3.00x    6.50x   20.93x   22.7
+-E s/alt/HIT/g   128M sparse      639.4    439.1   3540.1   8273.3  13324.6    3.76x   18.84x   20.84x   19.1
+-E s/[a-z]+/Z/g  128M dense       326.8    353.6   2895.9  12354.3  17800.8    6.15x   34.93x   54.48x   14.1
+-E s/\s+/ /g     128M dense      1562.5    452.6   3779.4  13892.5  15681.5    4.15x   30.70x   10.04x   11.9
+-E s/\w+/W/g     128M dense       334.9    356.1   2901.3  11375.5  17533.6    6.04x   31.94x   52.36x   15.7
+-E s/foobar$/E   128M sparse      843.0   1365.1   5549.4  11197.9  18587.2    3.35x    8.20x   22.05x    8.3
+-E s/.*/\U&/    128M dense         70.8    189.5   1387.7  12158.5  14758.9   10.64x   64.17x  208.58x   21.3
+-n /foobar/p     128M sparse      977.2   1703.3   7017.6  12820.5  18685.9    2.66x    7.53x   19.12x   11.6
+y/a-z/A-Z/       128M dense      1614.0   1435.7   5669.9  12482.0  15509.5    2.74x    8.69x    9.61x   10.3
+-n 1,1000p       128M sparse     4163.2 101159.0 135847.0  31067.9  32264.4    0.24x    0.31x    7.75x   21.9
+
+geomean (all 12)                                                               3.27x   11.89x   25.22x
+
+cons/rgs = cons / rgs; 1t/rgs1t = cons-1t / rgs-1t; cons/gnu = cons / gnu.
+spread%  = largest difference between 3 set bests relative to median.
+
+----------------------------------------------------------------------------------------------------
+BENCHMARK LIMITS (read before citing any ratio):
+  * CPU: AMD Ryzen AI 9 365 w/ Radeon 880M (governor: powersave, pin: none)
+  * Rounds/pass: 3
+  * Measurement: full cold CLI subprocess wall time (includes SBCL image startup
+    vs ~0.4-1.5 ms for GNU sed / ripgsed, which compresses cons-sed ratios).
+  * Cache: warm OS page cache, output redirected to /dev/null; md5sum verified.
+----------------------------------------------------------------------------------------------------

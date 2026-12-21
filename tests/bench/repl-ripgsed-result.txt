@@ -1,0 +1,24 @@
+sed REPL benchmark: in-process cons-sed (AVX512) vs ripgsed subprocess (ripgsed 0.2.2)
+(trivial-benchmark, 10 iters, 2 warmup; MB/s = 10^6 B/s; LC_ALL=C; warm OS cache)
+NOTE: cons-sed runs in-process (zero startup); ripgsed runs as a subprocess.
+      For apples-to-apples cold CLI comparison, use tests/bench/3x3-ripgsed.lisp.
+
+case                         rgs-1t    rgs       cons-1t   cons      1t/rgs1t  cons/rgs 
+s/a/X/g          16M sparse      479.2    1210.2   26651.7   24314.8    55.61x    20.09x
+s/a/X/g          16M dense       380.1    1220.2   26886.6   25831.0    70.73x    21.17x
+s/a/X/gI         16M dense       151.8     645.8   25516.7   22951.0   168.10x    35.54x
+s/foobar/QUX/g   16M sparse      880.2    1640.8   18059.4   16644.1    20.52x    10.14x
+s/foobar/QUX/g   16M dense       884.2    1823.2   14357.9   21676.0    16.24x    11.89x
+-E s/alt/HIT/g   16M sparse      333.9    1168.3   13294.1   14627.0    39.82x    12.52x
+-E s/[a-z]+/Z/g  16M dense       263.8    1280.4   26255.4   23237.1    99.55x    18.15x
+-E s/[a-zA-Z]+/Z 16M dense       308.8    1252.0   19599.6   19395.6    63.46x    15.49x
+-E s/[^f]+/Z/g   16M dense       171.5     887.1    3982.7   13336.4    23.23x    15.03x
+-E s/\s+/ /g     16M dense       386.1    1195.4   25153.2   21050.5    65.15x    17.61x
+-E s/\w+/W/g     16M dense       296.6    1111.2   17467.2   20422.7    58.90x    18.38x
+-E s/foobar$/E   16M sparse      846.3    1833.5   24297.2   81641.0    28.71x    44.53x
+-E s/.*/\U&/    16M dense        169.5     821.8   22904.0   17867.1   135.16x    21.74x
+y/a-z/A-Z/       16M dense      1026.3    1866.2   24947.5   24966.1    24.31x    13.38x
+-n /foobar/p     16M sparse      948.2    2263.2   19878.2   63913.2    20.96x    28.24x
+-n 1~2p          16M sparse     1718.2    2242.5   13153.4   13678.9     7.66x     6.10x
+
+geomean (16 cases)                                                      41.41x    17.39x
