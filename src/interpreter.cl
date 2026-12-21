@@ -239,6 +239,7 @@ nothing matched."
                          (values (slab-buf out) (slab-len out) t))
                         (t
                          (values nil pat-len nil))))))
+
 (declaim (inline %y-in-place))
 (defun %y-in-place (lut buf len)
   "Replace each byte of BUF[0..LEN) by its entry in the table LUT."
