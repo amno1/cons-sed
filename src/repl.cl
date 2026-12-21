@@ -25,10 +25,12 @@
 
 (declaim (optimize (speed 3) (safety 1)))
 
+(declaim (inline %items))
 (defun %items (x)
   "X as a list."
   (if (listp x) x (list x)))
 
+(declaim (inline %text))
 (defun %text (x)
   "The string for the value X of an option."
   ;; X is of any type.
