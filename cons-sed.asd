@@ -39,10 +39,10 @@
   :depends-on ("sb-posix"
                "sb-simd"
                "character-classes"
-               "conslib-common"
-               "conslib-spawn"
-               "conslib-io"
-               "conslib-pool"
+               "conslib/common"
+               "conslib/spawn"
+               "conslib/io"
+               "conslib/pool"
                "cons-re")
   :components ((:module "src"
                 :serial t
@@ -59,7 +59,7 @@
   :author "Arthur Miller <arthur.miller@live.com>"
   :licence "GPLv3.0"
   :version "0.1.0"
-  :depends-on (:cons-sed/api "sb-posix" "conslib-common" "conslib-io")
+  :depends-on (:cons-sed/api "sb-posix" "conslib/common" "conslib/io")
   :components ((:module "src"
                 :serial t
                 :components ((src "packages")
@@ -79,7 +79,7 @@
   :author "Arthur Miller <arthur.miller@live.com>"
   :licence "GPLv3.0"
   :version "0.1.0"
-  :depends-on (:cons-sed "sb-posix" "conslib-common" "conslib-cli" "conslib-io")
+  :depends-on (:cons-sed "sb-posix" "conslib/common" "conslib/cli" "conslib/io")
   :build-operation program-op
   :build-pathname "bin/sed"
   :entry-point "sed.cli::main"
