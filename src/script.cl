@@ -26,8 +26,6 @@
 
 (declaim (optimize (speed 3) (safety 1)))
 
-(declaim (ftype (function (fixnum) (values (or null ub8-vector) t)) read-all-fd))
-
 (defconstant +o-cloexec+ #+linux #x80000 #-linux 0)
 (defparameter *sed-compat-version* '(4 9))
 

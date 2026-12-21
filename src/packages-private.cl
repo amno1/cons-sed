@@ -30,6 +30,7 @@
    #:fpopcount
    #:ftzcnt
    #:quote-name
+   #:read-all-fd
    #:spawn-process
    #:st-mode
    #:st-size
@@ -44,16 +45,25 @@
    #:%close
    #:%pipe2
    #:%posix-fadvise
-   #:%pread
    #:%read
    #:%write
    #:+exit-failure+
    #:+exit-success+
    #:+spawn-reset-signals+)
   (:import-from #:conslib.io
+   #:+io-buffer-size+
+   #:+posix-fadv-sequential+
+   #:+madv-willneed+
+   #:+madv-dontneed+
+   #:+madv-hugepage+
+   #:%madvise
+   #:copy-fd-range
+   #:full-pread
+   #:full-pread-ub8
    #:full-write
    #:full-writev
-   #:null-sap)
+   #:null-sap
+   #:stream-fd-lines)
   (:import-from #:conslib.pool
    #:checkout-workers
    #:dispatch-worker

@@ -25,158 +25,108 @@
 
 (declaim (optimize (speed 3) (safety 1)))
 
-(defconstant +fadv-willneed+ 3)
-
 ;;; Shared fd / mmap execution helpers
 
-(defun read-all-fd (fd)
-  "Read all bytes from non-seekable FD into a UB8-VECTOR.
-Returns (VALUES VECTOR NIL) or (VALUES NIL ERRNO)."
-  (declare (type fixnum fd))
-  ;; Dynamic chunk list concatenation.
-  (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
-  (let ((buf (make-array 65536 :element-type '(unsigned-byte 8)))
-        (chunks nil)
-        (total 0))
-    (declare (type fixnum total))
-    (sb-sys:with-pinned-objects (buf)
-      (loop
-        with sap = (sb-sys:vector-sap buf)
-        for n of-type fixnum = (%read fd sap 65536) do
-          (cond ((> n 0)
-                 (push (subseq buf 0 n) chunks)
-                 (incf total n))
-                ((= n 0) (return))
-                ((/= (errno) sb-posix:eintr)
-                 (return-from read-all-fd (values nil (errno)))))))
-    (let ((all (make-array total :element-type '(unsigned-byte 8)))
-          (pos total))
-      (declare (type fixnum pos))
-      (dolist (chunk chunks (values all nil))
-        (decf pos (length (the ub8-vector chunk)))
-        (replace all (the ub8-vector chunk) :start1 pos)))))
-
-(defstruct (fast-stream (:conc-name fstream-) (:copier nil))
-  "The state of %PROCESS-FD-STREAMING-FAST: a buffer of the bytes read, how
-many of them are valid, and the slab that holds what is written."
-  (buf nil :type ub8-vector)
-  (valid 0 :type fixnum)
-  (slab nil :type out-slab))
-
-(declaim (inline %fstream-read))
-(defun %fstream-read (fs in-fd read-size)
-  "Read up to READ-SIZE bytes from IN-FD into the buffer of FS, after the valid
-ones, which makes room for them.  Return what %READ returns."
-  (declare (type fast-stream fs)
-           (type fixnum in-fd read-size)
-           ;; a SAP is boxed to read into the buffer
-           (sb-ext:muffle-conditions sb-ext:compiler-note))
-  (let ((need (+ (fstream-valid fs) read-size))
-        (buf (fstream-buf fs)))
-    (when (> need (length buf))
-      (let ((new (make-array (max need (* 2 (length buf)))
-                             :element-type '(unsigned-byte 8))))
-        (when (plusp (fstream-valid fs))
-          (replace new buf :end2 (fstream-valid fs)))
-        (setf (fstream-buf fs) new
-              buf new)))
-    (sb-sys:with-pinned-objects (buf)
-      (%read in-fd (sb-sys:sap+ (sb-sys:vector-sap buf) (fstream-valid fs))
-             read-size))))
-
-(declaim (inline %fstream-last-delim))
-(defun %fstream-last-delim (fs delim)
-  "The position of the last DELIM byte among the valid ones of FS, or -1."
-  (declare (type fast-stream fs)
-           ;; a SAP is boxed to search the buffer
-           (sb-ext:muffle-conditions sb-ext:compiler-note))
-  (let ((buf (fstream-buf fs)))
-    (sb-sys:with-pinned-objects (buf)
-      (simd-find-u8-sap-backward (sb-sys:vector-sap buf) 0 (fstream-valid fs)
-                                 delim))))
-
-(declaim (inline %fstream-flush))
-(defun %fstream-flush (fs out-fd)
-  "Write what the slab of FS holds to OUT-FD, and empty it.  Return nil, or the
-errno of a failed write."
-  (declare (type fast-stream fs)
-           (type fixnum out-fd)
-           ;; a SAP is boxed to write the slab
-           (sb-ext:muffle-conditions sb-ext:compiler-note))
-  (let* ((slab (fstream-slab fs))
-         (slen (slab-len slab)))
-    (when (plusp slen)
-      (let ((werr (sb-sys:with-pinned-objects ((slab-buf slab))
-                    (full-write out-fd (sb-sys:vector-sap (slab-buf slab))
-                                slen))))
-        (setf (slab-len slab) 0)
-        werr))))
-
-(declaim (inline %fstream-process))
-(defun %fstream-process (fs spec regs end out-fd)
-  "Run the substitution SPEC on the first END bytes of the buffer of FS, and
-write the result to OUT-FD.  REGS are the registers to match with.  Return nil,
-or the errno of a failed write."
-  (declare (type fast-stream fs)
-           (type fixnum end out-fd)
-           ;; a SAP is boxed to run the substitution on the buffer
-           (sb-ext:muffle-conditions sb-ext:compiler-note))
-  (let ((buf (fstream-buf fs)))
-    (sb-sys:with-pinned-objects (buf)
-      (sed-subst-chunk spec (sb-sys:vector-sap buf) 0 end (fstream-slab fs)
-                       regs)))
-  (%fstream-flush fs out-fd))
-
-(declaim (inline %fstream-drop))
-(defun %fstream-drop (fs prefix)
-  "Remove the first PREFIX bytes from the valid ones of FS."
-  (declare (type fast-stream fs)
-           (type fixnum prefix))
-  (let ((rem (- (fstream-valid fs) prefix))
-        (buf (fstream-buf fs)))
-    (when (plusp rem)
-      (replace buf buf :start2 prefix :end2 (fstream-valid fs)))
-    (setf (fstream-valid fs) rem)))
-
-(defun %process-fd-streaming-fast (spec in-fd out-fd &key unbuffered)
-  "Stream IN-FD through the fast substitution SPEC in bounded chunks, without
-buffering all of it, and write the result to OUT-FD.  A true UNBUFFERED reads
-in small pieces.  Return the exit status, and after a failure the kind of it,
-:READ or :WRITE, and the errno."
-  (declare (type subst-spec spec)
+(defun %process-fd-streaming-fast (program in-fd out-fd &key unbuffered)
+  "Stream IN-FD through :SUBST, :FILTER, or :TRANSLIT in bounded chunks."
+  (declare (type sed-program program)
            (type fixnum in-fd out-fd)
            (sb-ext:muffle-conditions sb-ext:compiler-note))
-  (loop with read-size of-type fixnum = (if unbuffered 4096 (* 256 1024))
-        with delim = (sspec-line-delim spec)
-        with fs = (make-fast-stream
-                   :buf (make-array (* 2 read-size)
-                                    :element-type '(unsigned-byte 8))
-                   :slab (make-out-slab
-                          :buf (make-array (* 2 read-size)
-                                           :element-type '(unsigned-byte 8))))
-        with regs = (if (sspec-regex-p spec)
-                        (make-regexp-registers (sspec-regexp spec))
-                        (make-array 2 :element-type 'fixnum
-                                      :initial-element -1))
-        for n of-type fixnum = (%fstream-read fs in-fd read-size)
-        do (cond
-             ((> n 0)
-              (incf (fstream-valid fs) n)
-              (let ((prefix (1+ (%fstream-last-delim fs delim))))
-                (when (plusp prefix)
-                  (let ((werr (%fstream-process fs spec regs prefix out-fd)))
-                    (when werr
-                      (return (values +exit-fatal+ :write werr))))
-                  (%fstream-drop fs prefix))))
-             ((= n 0)
-              (when (plusp (fstream-valid fs))
-                (let ((werr (%fstream-process fs spec regs (fstream-valid fs)
-                                              out-fd)))
-                  (when werr
-                    (return (values +exit-fatal+ :write werr)))))
-              (return (values 0 nil nil)))
-             ((/= (errno) sb-posix:eintr)
-              (return (values +exit-fatal+ :read (errno)))))))
+  (let* ((fkind (sed-program-fast-kind program))
+         (fdata (sed-program-fast-data program))
+         (delim (sed-program-line-delim program))
+         (read-size (if unbuffered 4096 +io-buffer-size+))
+         (slab (make-out-slab :buf (make-array (* 2 read-size)
+                                               :element-type '(unsigned-byte 8))
+                              :allow-pass t))
+         (regs (case fkind
+                 (:subst (if (sspec-regex-p fdata)
+                             (make-regexp-registers (sspec-regexp fdata))
+                             (make-array 2 :element-type 'fixnum :initial-element -1)))
+                 (:filter (make-regexp-registers (getf fdata :regexp))))))
+    (multiple-value-bind (werr rerr)
+        (stream-fd-lines
+         in-fd delim
+         (lambda (sap start end eof-p)
+           (declare (ignore eof-p))
+           (slab-reset slab)
+           (ecase fkind
+             (:subst (sed-subst-chunk fdata sap start end slab regs))
+             (:filter (sed-filter-chunk (getf fdata :regexp)
+                                        (getf fdata :keep-matching-p)
+                                        sap start end slab regs))
+             (:translit (sed-translit-chunk sap start end slab
+                                            (yspec-lut fdata)
+                                            (yspec-contiguous-p fdata)
+                                            (yspec-range-lo fdata)
+                                            (yspec-range-hi fdata)
+                                            (yspec-range-delta fdata))))
+           (%flush-slab out-fd slab))
+         :buffer-size read-size
+         :find-delim-backward #'simd-find-u8-sap-backward)
+      (cond (rerr (values +exit-fatal+ :read rerr))
+            (werr (values +exit-fatal+ :write werr))
+            (t (values 0 nil nil))))))
+
+(defun %process-fd-streaming-vm (program in-fd out-fd state last-file-p
+                                 &key unbuffered (filename "-"))
+  "Stream IN-FD through INTERPRET-PROGRAM in bounded chunks without slurping."
+  (declare (type sed-program program)
+           (type fixnum in-fd out-fd)
+           (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (let* ((local-state-p (null state))
+         (vm (or state (make-sed-vm-state)))
+         (delim (sed-program-line-delim program))
+         (read-size (if unbuffered 4096 +io-buffer-size+))
+         (slab (make-out-slab :buf (make-array (* 2 read-size)
+                                               :element-type '(unsigned-byte 8))))
+         (rc 0)
+         (werr nil)
+         (quit-p nil))
+    (unwind-protect
+         (progn
+           (multiple-value-bind (stopped rerr)
+               (stream-fd-lines
+                in-fd delim
+                (lambda (sap start end eof-p)
+                  (multiple-value-bind (chunk-rc next-line chunk-quit werr0)
+                      (interpret-program program (sb-sys:sap+ sap start)
+                                         (- end start) slab
+                                         :state vm
+                                         :last-file-p (and eof-p last-file-p)
+                                         :out-fd out-fd
+                                         :filename filename)
+                    (declare (ignore next-line))
+                    (setf rc chunk-rc
+                          quit-p chunk-quit
+                          werr (or werr0
+                                   (when (and (or unbuffered eof-p chunk-quit)
+                                              (plusp (slab-len slab)))
+                                     (prog1 (%flush-slab out-fd slab)
+                                       (slab-reset slab)))))
+                    (when (or werr quit-p)
+                      :stop)))
+                :buffer-size read-size
+                :hold-last-line (sed-program-need-last-line-p program)
+                :find-delim-backward #'simd-find-u8-sap-backward)
+             (declare (ignore stopped))
+             (when rerr
+               (return-from %process-fd-streaming-vm
+                 (values +exit-fatal+ :read rerr))))
+           ;; Finish a cycle deferred by n/N when EOF arrived with no trailing bytes.
+           (when (and (null werr) (not quit-p) last-file-p (vm-resume-pc vm))
+             (multiple-value-bind (chunk-rc next-line chunk-quit werr0)
+                 (interpret-program program (null-sap) 0 slab
+                                    :state vm :last-file-p t
+                                    :out-fd out-fd :filename filename)
+               (declare (ignore next-line))
+               (setf rc chunk-rc quit-p chunk-quit werr werr0)))
+           (when (and (null werr) (plusp (slab-len slab)))
+             (setf werr (%flush-slab out-fd slab))
+             (slab-reset slab))
+           (values (if werr +exit-fatal+ rc) (when werr :write) werr))
+      (when local-state-p
+        (close-vm-state-files vm)))))
 
 (declaim (inline %kernel-status))
 (defun %kernel-status (werr)
@@ -432,28 +382,6 @@ Returns (VALUES EXIT-STATUS WRITE-ERRNO QUIT-P)."
                                       (slab-len slab)))))))
         (values (if werr +exit-fatal+ rc) werr quit-p)))))
 
-(defun %pread-all (fd offset buf max-bytes)
-  "Read up to MAX-BYTES starting at OFFSET from FD into UB8-VECTOR BUF.
-Returns (VALUES BYTES-READ ERRNO)."
-  (declare (type fixnum fd offset max-bytes)
-           (type ub8-vector buf)
-           (optimize (speed 3) (safety 0)))
-  (let ((done 0))
-    (declare (type fixnum done))
-    (sb-sys:with-pinned-objects (buf)
-      (loop
-        with sap = (sb-sys:vector-sap buf)
-        while (< done max-bytes)
-        do (let ((n (%pread fd (sb-sys:sap+ sap done)
-                            (- max-bytes done)
-                            (+ offset done))))
-             (declare (type fixnum n))
-             (cond ((> n 0) (incf done n))
-                   ((= n 0) (return))
-                   ((/= (errno) sb-posix:eintr)
-                    (return-from %pread-all (values done (errno))))))))
-    (values done nil)))
-
 (defun %write-tail-pread (fd size delim out-fd)
   "Write only the final DELIM-delimited record of FD (size SIZE) without mmap
 when it fits in the trailing 64 KiB window. Returns (VALUES HANDLED-P WRITE-ERRNO)."
@@ -464,7 +392,7 @@ when it fits in the trailing 64 KiB window. Returns (VALUES HANDLED-P WRITE-ERRN
          (off (- size win))
          (buf (make-array win :element-type '(unsigned-byte 8))))
     (declare (type fixnum win off))
-    (multiple-value-bind (got rerr) (%pread-all fd off buf win)
+    (multiple-value-bind (got rerr) (full-pread-ub8 fd off buf win)
       (when (or rerr (/= got win) (<= got 0))
         (return-from %write-tail-pread (values nil nil)))
       (let ((search-end (if (= (aref buf (1- got)) delim) (1- got) got)))
@@ -493,7 +421,7 @@ line each fit inside 64 KiB. Returns (VALUES HANDLED-P WRITE-ERRNO)."
   (let* ((win (min size 65536))
          (buf (make-array win :element-type '(unsigned-byte 8))))
     (declare (type fixnum win))
-    (multiple-value-bind (got rerr) (%pread-all fd 0 buf win)
+    (multiple-value-bind (got rerr) (full-pread-ub8 fd 0 buf win)
       (when (or rerr (/= got win) (<= got 0))
         (return-from %write-head-tail-pread (values nil nil)))
       (sb-sys:with-pinned-objects (buf)
@@ -540,7 +468,7 @@ Returns (VALUES HANDLED-P WRITE-ERRNO)."
       (let* ((win (min size 65536))
              (buf (make-array win :element-type '(unsigned-byte 8))))
         (declare (type fixnum win))
-        (multiple-value-bind (got rerr) (%pread-all in-fd 0 buf win)
+        (multiple-value-bind (got rerr) (full-pread-ub8 in-fd 0 buf win)
           (when (or rerr (/= got win) (<= got 0))
             (return-from %trim-lines-cfr (values nil nil)))
           (sb-sys:with-pinned-objects (buf)
@@ -555,7 +483,7 @@ Returns (VALUES HANDLED-P WRITE-ERRNO)."
              (off (- size win))
              (buf (make-array win :element-type '(unsigned-byte 8))))
         (declare (type fixnum win off))
-        (multiple-value-bind (got rerr) (%pread-all in-fd off buf win)
+        (multiple-value-bind (got rerr) (full-pread-ub8 in-fd off buf win)
           (when (or rerr (/= got win) (<= got 0))
             (return-from %trim-lines-cfr (values nil nil)))
           (let ((search-end (if (= (aref buf (1- got)) delim) (1- got) got)))
@@ -571,7 +499,7 @@ Returns (VALUES HANDLED-P WRITE-ERRNO)."
                 (setf end (+ off (if (< prev 0) 0 (1+ prev))))))))))
     (if (<= end start)
         (values t nil)
-        (%copy-fd-range in-fd start out-fd (- end start)))))
+        (copy-fd-range in-fd start out-fd (- end start)))))
 
 (defun %process-head-or-quit-fd (in-fd out-fd delim n1 n2 quiet-p)
   "Stream lines N1..N2 from IN-FD via bounded read(2) without full-file mmap.
@@ -617,24 +545,6 @@ Returns (VALUES EXIT-STATUS KIND ERRNO)."
           ((/= (errno) sb-posix:eintr)
            (return-from %process-head-or-quit-fd
              (values +exit-fatal+ :read (errno)))))))))
-
-(defun %pread-sap-all (fd sap count offset)
-  "Read up to COUNT bytes from FD at OFFSET into SAP, retrying on EINTR.
-Returns (VALUES BYTES-READ ERRNO-OR-NIL)."
-  (declare (type fixnum fd count offset)
-           (type sb-sys:system-area-pointer sap)
-           (sb-ext:muffle-conditions sb-ext:compiler-note))
-  (let ((done 0))
-    (declare (type fixnum done))
-    (loop while (< done count)
-          do (let ((n (%pread fd (sb-sys:sap+ sap done) (- count done) (+ offset done))))
-               (declare (type fixnum n))
-               (cond
-                 ((> n 0) (incf done n))
-                 ((= n 0) (return-from %pread-sap-all (values done nil)))
-                 ((/= (errno) sb-posix:eintr)
-                  (return-from %pread-sap-all (values done (errno)))))))
-    (values done nil)))
 
 (defun %locate-delim-in-wave (buf-sap wchunks sub-starts sub-ends sub-counts delim start-pos rem)
   "Find byte offset right after the REM-th DELIM starting at START-POS in a wave.
@@ -696,7 +606,7 @@ Returns the number of sub-chunks dispatched."
          (lambda (worker-buf)
            (declare (ignore worker-buf))
            (multiple-value-bind (got rerr)
-               (%pread-sap-all in-fd (sb-sys:sap+ buf-sap cs) (- ce cs) (+ off cs))
+               (full-pread in-fd (sb-sys:sap+ buf-sap cs) (- ce cs) (+ off cs))
              (declare (type fixnum got))
              (setf (aref sub-errs j) (or rerr 0))
              (when (and (null rerr) (> got 0))
@@ -1295,12 +1205,25 @@ Returns (VALUES EXIT-STATUS KIND ERRNO)."
       ((= (logand mode +s-ifmt+) +s-ifreg+)
        (%process-regular-file program in-fd out-fd size threads state
                               last-file-p filename))
-      ((sed-program-fast-subst program)
-       (%process-fd-streaming-fast (sed-program-fast-subst program) in-fd
-                                   out-fd :unbuffered unbuffered))
+      ((and (null state) last-file-p
+            (member (sed-program-fast-kind program) '(:subst :filter :translit)))
+       (%process-fd-streaming-fast program in-fd out-fd :unbuffered unbuffered))
+      ((and (null state) last-file-p (not unbuffered)
+            (eq (sed-program-fast-kind program) :head))
+       (let ((fdata (sed-program-fast-data program)))
+         (%process-head-or-quit-fd in-fd out-fd (sed-program-line-delim program)
+                                   (car fdata) (cdr fdata) nil)))
+      ((and (null state) last-file-p (not unbuffered)
+            (eq (sed-program-fast-kind program) :quit-line)
+            (zerop (third (sed-program-fast-data program))))
+       (let ((limit (first (sed-program-fast-data program))))
+         (if (or (sed-program-quiet-p program) (<= limit 0))
+             (values 0 nil nil)
+             (%process-head-or-quit-fd in-fd out-fd (sed-program-line-delim program)
+                                       1 limit nil))))
       (t
-       (%dispatch-read-all program in-fd out-fd threads state last-file-p
-                           filename)))))
+       (%process-fd-streaming-vm program in-fd out-fd state last-file-p
+                                 :unbuffered unbuffered :filename filename)))))
 ;;; Programmatic / REPL API
 
 (defun compile-script (script &key regexp-extended posix quiet

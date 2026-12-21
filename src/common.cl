@@ -40,62 +40,6 @@
 (defconstant +parallel-min-size+ (* 4 1024 1024)
   "Minimum regular-file byte size before dispatching parallel workers.")
 
-(defconstant +posix-fadv-sequential+ 2)
-
-(sb-alien:define-alien-routine ("madvise" %madvise) sb-alien:int
-  (addr sb-sys:system-area-pointer)
-  (len sb-alien:unsigned-long)
-  (advice sb-alien:int))
-
-(defconstant +madv-willneed+ 3)
-(defconstant +madv-dontneed+ 4)
-(defconstant +madv-hugepage+ 14)
-
-(locally (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
-  #+linux
-  (sb-alien:define-alien-routine ("copy_file_range" %copy-file-range) sb-alien:long
-    (fd-in sb-alien:int)
-    (off-in sb-sys:system-area-pointer)
-    (fd-out sb-alien:int)
-    (off-out sb-sys:system-area-pointer)
-    (len sb-alien:unsigned-long)
-    (flags sb-alien:unsigned-int)))
-
-(defun %copy-fd-range (in-fd start out-fd len)
-  "Copy LEN bytes from IN-FD at offset START to OUT-FD via copy_file_range(2).
-Returns (VALUES COPIED-P ERRNO). When COPIED-P is NIL and ERRNO is NIL,
-no bytes were copied and caller should fall back to userspace write(2)."
-  (declare (type fixnum in-fd start out-fd len)
-           (sb-ext:muffle-conditions sb-ext:compiler-note))
-  #-linux
-  (declare (ignore in-fd start out-fd len))
-  #-linux
-  (values nil nil)
-  #+linux
-  (when (<= len 0)
-    (return-from %copy-fd-range (values t nil)))
-  #+linux
-  (let ((rem len)
-        (copied 0))
-    (declare (type fixnum rem copied))
-    (sb-alien:with-alien ((off-buf (array (sb-alien:signed 64) 1)))
-      (let ((off-sap (sb-alien:alien-sap off-buf)))
-        (setf (sb-sys:signed-sap-ref-64 off-sap 0) start)
-        (loop while (plusp rem)
-              for n of-type fixnum = (%copy-file-range in-fd off-sap out-fd (null-sap) rem 0)
-              do (cond
-                   ((> n 0)
-                    (incf copied n)
-                    (decf rem n))
-                   ((= n 0)
-                    (return-from %copy-fd-range (values t nil)))
-                   ((= (errno) sb-posix:eintr))
-                   ((zerop copied)
-                    (return-from %copy-fd-range (values nil nil)))
-                   (t
-                    (return-from %copy-fd-range (values t (errno)))))))
-      (values t nil))))
-
 (defvar *invocation-name* "sed"
   "argv[0] as typed, which getopt-style diagnostics and the usage line use.")
 
