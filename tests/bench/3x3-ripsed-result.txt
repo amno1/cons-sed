@@ -1,0 +1,33 @@
+sed vs ripsed CLI, 3 sets x 3 runs: median of per-set best (MB/s = 10^6 bytes/s)
+gnu:     /usr/bin/sed (/usr/bin/sed (GNU sed) 4.10) < file
+ripsed:  /home/arthur/repos/sed/ripsed/target/release/ripsed --pipe (ripsed 0.3.2) < file
+lsed-p:  /home/arthur/repos/cl/cons-sed/bin/lsed (SED_THREADS=1) < file
+lsed-f:  /home/arthur/repos/cl/cons-sed/bin/lsed file (mmap + parallel)
+locale:  LC_ALL=C
+
+case                           gnu      ripsed   lsed-p   lsed-f   pipe/rs  file/rs  pipe/gnu file/gnu
+s/a/X/g          128M sparse      284.1    247.9  10091.2  14253.0   40.70x   57.49x   35.52x   50.17x
+s/foobar/QUX/g   128M sparse      709.3    682.4   8839.8  14346.4   12.95x   21.02x   12.46x   20.23x
+s/foobar/QUX/g   128M dense       578.5    567.0   7721.0  14207.8   13.62x   25.06x   13.35x   24.56x
+-E s/alt/HIT/g   128M sparse      527.2   1041.0   6677.2  12773.6    6.41x   12.27x   12.66x   24.23x
+-E s/[a-z]+/Z/g  128M dense       275.8    135.8  10448.7  15778.3   76.97x  116.23x   37.88x   57.21x
+-E s/\s+/ /g     128M dense      1334.8    439.4  12678.2  16069.2   28.85x   36.57x    9.50x   12.04x
+-E s/\w+/W/g     128M dense       278.6    134.9   9522.0  13906.2   70.57x  103.06x   34.18x   49.92x
+-E s/foobar$/E   128M sparse      729.9   1196.9   8789.1  16105.8    7.34x   13.46x   12.04x   22.07x
+-E s/.*/\U&/    128M dense         60.6    148.0  11123.5  15319.9   75.15x  103.50x  183.53x  252.77x
+/foobar/d        128M sparse      728.5   1492.3   9634.5  14469.3    6.46x    9.70x   13.23x   19.86x
+
+geomean (all 10)                                                     21.93x   34.21x   22.03x   34.37x
+
+pipe/rs  = lsed-p / ripsed; file/rs = lsed-f / ripsed;
+pipe/gnu = lsed-p / gnu;    file/gnu = lsed-f / gnu.
+
+----------------------------------------------------------------------------------------------------
+BENCHMARK LIMITS (read before citing any ratio):
+  * CPU: AMD Ryzen AI 9 365 w/ Radeon 880M (governor: powersave, pin: none)
+  * Measurement: full cold CLI subprocess wall time (includes SBCL image startup
+    vs ~1-2 ms for ripsed / ~0.4 ms for GNU sed, which compresses lsed ratios).
+  * Cache: warm OS page cache, output redirected to /dev/null; full 128M md5sum parity verified.
+  * ripsed uses --transform upper for \U&, and exits 1 with empty stderr on zero-match \s+.
+  * y/a-z/A-Z/ and -n 1,1000p are omitted (no equivalent in ripsed).
+----------------------------------------------------------------------------------------------------
