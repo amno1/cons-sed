@@ -1,0 +1,32 @@
+sed vs red CLI, 3 sets x 3 runs: median of per-set best (MB/s = 10^6 bytes/s)
+gnu:     /usr/bin/sed (/usr/bin/sed (GNU sed) 4.10)
+red:     /home/arthur/repos/red/red/target/release/red (red 1.0.2)
+lsed-1t: /home/arthur/repos/cl/cons-sed/bin/lsed (SED_THREADS=1)
+lsed:    /home/arthur/repos/cl/cons-sed/bin/lsed
+locale:  LC_ALL=C
+
+case                                gnu      red  lsed-1t     lsed   1t/red lsed/red  lsed/gnu
+s/a/X/g          128M sparse      286.9    145.2  13207.8  16187.4   90.98x  111.50x    56.43x
+s/foobar/QUX/g   128M sparse      718.8    208.3   9508.2  15128.1   45.64x   72.62x    21.05x
+s/foobar/QUX/g   128M dense       569.2    185.5   7587.5  12525.3   40.91x   67.54x    22.01x
+-E s/alt/HIT/g   128M sparse      545.0     31.8   7352.6  12141.5  231.00x  381.45x    22.28x
+-E s/[a-z]+/Z/g  128M dense       279.0     27.7  11458.1  15703.2  413.24x  566.34x    56.29x
+-E s/\s+/ /g     128M dense      1322.0     21.4  12274.7  15827.2  573.02x  738.86x    11.97x
+-E s/\w+/W/g     128M dense       280.5     13.4  10728.7  15793.2  802.63x 1181.52x    56.31x
+-E s/foobar$/E   128M sparse      719.0     18.7  10561.3  17151.3  564.83x  917.27x    23.85x
+-E s/.*/\U&/    128M dense         60.6     31.9  12242.9  15390.1  384.34x  483.14x   253.78x
+-n /foobar/p     128M sparse      820.9    228.6  11282.3  16990.8   49.36x   74.33x    20.70x
+y/a-z/A-Z/       128M dense      1369.5    181.9  13975.0  15097.5   76.84x   83.02x    11.02x
+-n 1,1000p       128M sparse     3678.8    258.2  27181.3  32098.3  105.26x  124.30x     8.73x
+
+geomean (all 12)                                                    171.48x  239.18x    28.32x
+
+1t/red = lsed-1t / red; lsed/red = lsed / red; lsed/gnu = lsed / gnu.
+
+----------------------------------------------------------------------------------------------------
+BENCHMARK LIMITS (read before citing any ratio):
+  * CPU: AMD Ryzen AI 9 365 w/ Radeon 880M (governor: powersave, pin: none)
+  * Measurement: full cold CLI subprocess wall time (includes SBCL image startup
+    vs ~1 ms for red / ~0.4 ms for GNU sed, which compresses lsed ratios).
+  * Cache: warm OS page cache, output redirected to /dev/null; full 128M md5sum parity verified.
+----------------------------------------------------------------------------------------------------
