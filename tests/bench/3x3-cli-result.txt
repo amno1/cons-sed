@@ -1,25 +1,25 @@
 sed CLI throughput, 3 sets x 3 runs: median of per-set best (MB/s = 10^6 bytes/s)
 gnu:    /usr/bin/sed (/usr/bin/sed (GNU sed) 4.10)
-scalar: /home/arthur/repos/cl/cons-sed/bin/sed (CONS_RE_SIMD=scalar)
-swar:   /home/arthur/repos/cl/cons-sed/bin/sed (CONS_RE_SIMD=swar)
-avx512: /home/arthur/repos/cl/cons-sed/bin/sed
+scalar: /home/arthur/repos/cl/cons-sed/bin/lsed (CONS_RE_SIMD=scalar)
+swar:   /home/arthur/repos/cl/cons-sed/bin/lsed (CONS_RE_SIMD=swar)
+avx512: /home/arthur/repos/cl/cons-sed/bin/lsed
 locale: LC_ALL=C
 
 case                           gnu      scalar   swar     avx512   a512/gnu swar/sc  a512/sw  spread%
-s/a/X/g          128M sparse      280.4   4293.2  11510.9  12745.1   45.45x    2.68x    1.11x   15.9
-s/foobar/QUX/g   128M sparse      708.4   4449.3  11136.7  12921.8   18.24x    2.50x    1.16x   15.7
-s/foobar/QUX/g   128M dense       575.6   3837.5   9957.5  10779.7   18.73x    2.59x    1.08x   22.2
--E s/alt/HIT/g   128M sparse      524.9   2351.9   3777.2  11935.8   22.74x    1.61x    3.16x   15.3
--E s/[a-z]+/Z/g  128M dense       275.2   4906.9  10826.6  13980.8   50.80x    2.21x    1.29x   23.5
--E s/\s+/ /g     128M dense      1310.6   5908.8   9329.0  13835.4   10.56x    1.58x    1.48x   14.4
--E s/\w+/W/g     128M dense       276.3   6249.7   7728.4  14318.2   51.83x    1.24x    1.85x   15.7
--E s/foobar$/E   128M sparse      705.6   7010.2  11556.5  14048.1   19.91x    1.65x    1.22x   21.5
--E s/.*/\U&/    128M dense         59.4   6236.9   9777.7  12916.7  217.45x    1.57x    1.32x   21.6
--n /foobar/p     128M sparse      803.9   3405.7   8559.2  16436.5   20.45x    2.51x    1.92x   11.5
-y/a-z/A-Z/       128M dense      1340.6   5859.6  10828.3  13811.3   10.30x    1.85x    1.28x   15.3
--n 1,1000p       128M sparse     3439.6  28931.5  29407.6  27823.4    8.09x    1.02x    0.95x   23.9
+s/a/X/g          128M sparse      279.6   4198.1  11311.0  15642.7   55.94x    2.69x    1.38x   13.6
+s/foobar/QUX/g   128M sparse      703.3   4353.9  11268.5  13008.1   18.50x    2.59x    1.15x   15.4
+s/foobar/QUX/g   128M dense       571.5   4142.8   9713.2  12861.0   22.50x    2.34x    1.32x   21.4
+-E s/alt/HIT/g   128M sparse      523.7   2269.5   4024.2  10806.4   20.64x    1.77x    2.69x   28.3
+-E s/[a-z]+/Z/g  128M dense       271.8   4785.4  11962.4  16593.0   61.05x    2.50x    1.39x   15.9
+-E s/\s+/ /g     128M dense      1264.2   4164.8  10253.4  14402.5   11.39x    2.46x    1.40x   18.7
+-E s/\w+/W/g     128M dense       277.5   4710.9   9073.7  14209.1   51.20x    1.93x    1.57x   21.5
+-E s/foobar$/E   128M sparse      712.9   7280.2  12966.7  15870.7   22.26x    1.78x    1.22x   26.4
+-E s/.*/\U&/    128M dense         59.3   6064.7   9890.0  12973.0  218.70x    1.63x    1.31x   17.5
+-n /foobar/p     128M sparse      802.3   3447.3  10250.4  16462.5   20.52x    2.97x    1.61x   16.3
+y/a-z/A-Z/       128M dense      1341.3   6096.1  10758.1  14863.4   11.08x    1.76x    1.38x   17.2
+-n 1,1000p       128M sparse     3356.1  28697.0  30790.9  29926.6    8.92x    1.07x    0.97x   37.8
 
-geomean (all 12)                                                     25.41x    1.84x    1.40x
+geomean (all 12)                                                     27.27x    2.05x    1.41x
 
 a512/gnu = avx512 / gnu; swar/sc = swar / scalar; a512/sw = avx512 / swar.
 spread%  = largest difference between 3 set bests relative to median.

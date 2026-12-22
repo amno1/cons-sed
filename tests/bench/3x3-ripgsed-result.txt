@@ -2,25 +2,25 @@ sed vs ripgsed CLI, 3 sets x 3 runs: median of per-set best (MB/s = 10^6 bytes/s
 gnu:     /usr/bin/sed (/usr/bin/sed (GNU sed) 4.10)
 rgs-1t:  /home/arthur/repos/sed/ripgsed/target/release/ripgsed (RIPGSED_JOBS=1, ripgsed 0.2.2)
 rgs:     /home/arthur/repos/sed/ripgsed/target/release/ripgsed (ripgsed 0.2.2)
-cons-1t: /home/arthur/repos/cl/cons-sed/bin/sed (SED_THREADS=1)
-cons:    /home/arthur/repos/cl/cons-sed/bin/sed
+cons-1t: /home/arthur/repos/cl/cons-sed/bin/lsed (SED_THREADS=1)
+cons:    /home/arthur/repos/cl/cons-sed/bin/lsed
 locale:  LC_ALL=C
 
 case                           gnu      rgs-1t   rgs      cons-1t  cons     cons/rgs 1t/rgs1t cons/gnu spread%
-s/a/X/g          128M sparse      280.2    454.2   2483.8  11979.4  13332.5    5.37x   26.37x   47.58x   19.8
-s/foobar/QUX/g   128M sparse      698.6   1159.9   4395.7   8512.5  11345.5    2.58x    7.34x   16.24x   33.6
-s/foobar/QUX/g   128M dense       570.1   1040.6   4197.9   7021.9  11207.2    2.67x    6.75x   19.66x   27.3
--E s/alt/HIT/g   128M sparse      530.2    359.6   2554.6   7129.7  11855.6    4.64x   19.83x   22.36x   17.7
--E s/[a-z]+/Z/g  128M dense       274.4    295.4   2339.6  10067.2  13768.8    5.89x   34.08x   50.18x   17.2
--E s/\s+/ /g     128M dense      1303.5    366.6   3226.7  10917.3  13839.5    4.29x   29.78x   10.62x   25.2
--E s/\w+/W/g     128M dense       276.7    296.5   2359.3   9706.9  14442.8    6.12x   32.74x   52.19x   13.5
--E s/foobar$/E   128M sparse      721.3   1154.3   4925.6   9083.4  13202.7    2.68x    7.87x   18.30x   13.3
--E s/.*/\U&/    128M dense         59.7    158.2   1136.7  11006.9  12123.4   10.67x   69.59x  203.04x   23.9
--n /foobar/p     128M sparse      803.2   1386.4   5856.4  10928.1  15102.6    2.58x    7.88x   18.80x   14.4
-y/a-z/A-Z/       128M dense      1340.5   1192.6   5060.0  10019.9  12627.3    2.50x    8.40x    9.42x   13.2
--n 1,1000p       128M sparse     3406.5  78712.2 108677.6  28612.5  25224.0    0.23x    0.36x    7.40x   18.3
+s/a/X/g          128M sparse      279.9    455.6   2530.4  11646.8  12653.7    5.00x   25.57x   45.21x   18.2
+s/foobar/QUX/g   128M sparse      706.5   1146.5   3942.4   8323.1  13852.8    3.51x    7.26x   19.61x   23.0
+s/foobar/QUX/g   128M dense       569.5   1031.4   3977.7   7038.2  12322.4    3.10x    6.82x   21.64x   20.9
+-E s/alt/HIT/g   128M sparse      528.2    355.4   2559.5   7014.6  12776.6    4.99x   19.74x   24.19x   21.0
+-E s/[a-z]+/Z/g  128M dense       273.7    282.5   2300.9  10511.2  15970.7    6.94x   37.21x   58.36x    9.0
+-E s/\s+/ /g     128M dense      1298.2    366.3   3175.1  11666.9  12772.8    4.02x   31.85x    9.84x   14.1
+-E s/\w+/W/g     128M dense       273.2    283.0   2327.5   9138.5  14698.8    6.32x   32.29x   53.81x   19.5
+-E s/foobar$/E   128M sparse      710.8   1146.6   4933.9   9081.7  15298.8    3.10x    7.92x   21.52x   13.4
+-E s/.*/\U&/    128M dense         59.2    155.1   1134.5  11092.4  13598.5   11.99x   71.53x  229.55x   22.0
+-n /foobar/p     128M sparse      809.2   1363.1   5739.2  11189.4  17329.5    3.02x    8.21x   21.41x   12.3
+y/a-z/A-Z/       128M dense      1318.7   1198.1   5105.8  10828.3  12950.6    2.54x    9.04x    9.82x   17.5
+-n 1,1000p       128M sparse     3276.9  69646.2  78394.4  27956.0  26710.5    0.34x    0.40x    8.15x   23.1
 
-geomean (all 12)                                                               3.20x   12.24x   24.47x
+geomean (all 12)                                                               3.59x   12.61x   26.53x
 
 cons/rgs = cons / rgs; 1t/rgs1t = cons-1t / rgs-1t; cons/gnu = cons / gnu.
 spread%  = largest difference between 3 set bests relative to median.
