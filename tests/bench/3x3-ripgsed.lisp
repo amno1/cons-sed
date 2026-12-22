@@ -6,7 +6,7 @@
 ;;;;   - Verify exact md5sum stdout parity across all contenders.
 ;;;;
 ;;;; Environment:
-;;;;   SED_BIN      path to bin/sed (default: ../../bin/sed)
+;;;;   SED_BIN      path to bin/lsed (default: ../../bin/lsed)
 ;;;;   GNU_SED      path to GNU sed (default: /usr/bin/sed)
 ;;;;   RIPGSED_BIN  path to ripgsed (default: ~/repos/sed/ripgsed/target/release/ripgsed)
 ;;;;   LC_ALL       locale (default: C)
@@ -26,7 +26,7 @@
        (merge-pathnames "repos/sbcl-512/run-sbcl.sh" (user-homedir-pathname)))))
 (defparameter *sed-bin*
   (or (sb-ext:posix-getenv "SED_BIN")
-      (namestring (truename (merge-pathnames "../../bin/sed" *here*)))))
+      (namestring (truename (merge-pathnames "../../bin/lsed" *here*)))))
 (defparameter *gnu-sed* (or (sb-ext:posix-getenv "GNU_SED") "/usr/bin/sed"))
 (defparameter *ripgsed-bin*
   (or (sb-ext:posix-getenv "RIPGSED_BIN")

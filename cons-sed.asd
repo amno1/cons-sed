@@ -81,7 +81,7 @@
   :version "0.1.0"
   :depends-on (:cons-sed "sb-posix" "conslib/common" "conslib/cli" "conslib/io")
   :build-operation program-op
-  :build-pathname "bin/sed"
+  :build-pathname "bin/lsed"
   :entry-point "sed.cli::main"
   :components ((:module "src"
                 :serial t

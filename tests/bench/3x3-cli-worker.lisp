@@ -5,7 +5,7 @@
 ;;;;
 ;;;; Environment:
 ;;;;   IMPL     gnu | scalar | swar | avx512
-;;;;   SED_BIN  path to bin/sed
+;;;;   SED_BIN  path to bin/lsed
 ;;;;   GNU_SED  path to GNU sed (default: /usr/bin/sed)
 ;;;;   LC_ALL   locale (default: C)
 ;;;;   ROUNDS   timed invocations per case per worker pass (default: 3)
@@ -18,7 +18,7 @@
 (defvar *impl* (or (sb-ext:posix-getenv "IMPL") "avx512"))
 (defvar *sed-bin*
   (or (sb-ext:posix-getenv "SED_BIN")
-      (namestring (truename (merge-pathnames "../../bin/sed" *here*)))))
+      (namestring (truename (merge-pathnames "../../bin/lsed" *here*)))))
 (defvar *gnu-sed* (or (sb-ext:posix-getenv "GNU_SED") "/usr/bin/sed"))
 (defvar *locale* (or (sb-ext:posix-getenv "LC_ALL") "C"))
 (defvar *rounds* (parse-integer (or (sb-ext:posix-getenv "ROUNDS") "3")))

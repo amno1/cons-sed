@@ -108,7 +108,7 @@ specified, then the standard input is read.
 (defun print-version (&optional (stream *standard-output*))
   "Write GNU sed --version text to STREAM."
   (print-version-info
-   "sed"
+   "lsed"
    "Jay Fenlason, Tom Lord, Ken Pizzini,
 Paolo Bonzini, Jim Meyering, and Assaf Gordon"
    stream

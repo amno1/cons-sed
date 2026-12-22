@@ -25,7 +25,7 @@ gnu() { "${GNU_BIN:+$GNU_BIN/}sed" "$@" | nofooter; return "${PIPESTATUS[0]}"; }
 check() {   # check LOCALE STDIN-FILE ARGS...
   local loc=$1 in=$2; shift 2
   LC_ALL=$loc gnu "$@" < "$in" > g.out 2> g.err; local gr=$?
-  (LC_ALL=$loc exec -a "sed" "$BIN/sed" "$@") < "$in" 2> l.err | nofooter > l.out
+  (LC_ALL=$loc exec -a "sed" "$BIN/lsed" "$@") < "$in" 2> l.err | nofooter > l.out
   local lr=${PIPESTATUS[0]}
   if cmp -s g.out l.out && cmp -s g.err l.err && [ "$gr" = "$lr" ]; then
     pass=$((pass + 1))
@@ -40,7 +40,7 @@ check() {   # check LOCALE STDIN-FILE ARGS...
 check_args() {  # check_args LOCALE ARGS...
   local loc=$1; shift
   LC_ALL=$loc gnu "$@" > g.out 2> g.err; local gr=$?
-  (LC_ALL=$loc exec -a "sed" "$BIN/sed" "$@") 2> l.err | nofooter > l.out
+  (LC_ALL=$loc exec -a "sed" "$BIN/lsed" "$@") 2> l.err | nofooter > l.out
   local lr=${PIPESTATUS[0]}
   if cmp -s g.out l.out && cmp -s g.err l.err && [ "$gr" = "$lr" ]; then
     pass=$((pass + 1))
@@ -53,7 +53,7 @@ check_args() {  # check_args LOCALE ARGS...
 check_err() {  # check_err LOCALE STDIN-FILE ARGS...
   local loc=$1 in=$2; shift 2
   LC_ALL=$loc gnu "$@" < "$in" > g.out 2> g.err; local gr=$?
-  (LC_ALL=$loc exec -a "sed" "$BIN/sed" "$@") < "$in" 2> l.err | nofooter > l.out
+  (LC_ALL=$loc exec -a "sed" "$BIN/lsed" "$@") < "$in" 2> l.err | nofooter > l.out
   local lr=${PIPESTATUS[0]}
   sed -i -E 's/^sed: -e expression #[0-9]+, char [0-9]+: /sed: /' g.err
   if cmp -s g.out l.out && cmp -s g.err l.err && [ "$gr" = "$lr" ]; then
@@ -128,7 +128,7 @@ check_args C -s -n '$p' f1.txt f2.txt
 printf 'hello alpha\n' > ro1.txt
 printf 'hello alpha\n' > ro2.txt
 chmod 0444 ro1.txt ro2.txt
-"$BIN/sed" -i 's/alpha/OMEGA/g' ro1.txt
+"$BIN/lsed" -i 's/alpha/OMEGA/g' ro1.txt
 /usr/bin/sed -i 's/alpha/OMEGA/g' ro2.txt
 if cmp -s ro1.txt ro2.txt; then
   pass=$((pass + 1))
@@ -138,7 +138,7 @@ else
 fi
 cp sample.txt ip1.txt
 cp sample.txt ip2.txt
-"$BIN/sed" -i.bak 's/alpha/BETA/g' ip1.txt
+"$BIN/lsed" -i.bak 's/alpha/BETA/g' ip1.txt
 /usr/bin/sed -i.bak 's/alpha/BETA/g' ip2.txt
 if cmp -s ip1.txt ip2.txt && cmp -s ip1.txt.bak ip2.txt.bak; then
   pass=$((pass + 1))
@@ -152,7 +152,7 @@ printf 'orig\n' > target1.txt
 printf 'orig\n' > target2.txt
 ln -s target1.txt sym1.txt
 ln -s target2.txt sym2.txt
-"$BIN/sed" -i 's/NOHIT/X/' sym1.txt
+"$BIN/lsed" -i 's/NOHIT/X/' sym1.txt
 /usr/bin/sed -i 's/NOHIT/X/' sym2.txt
 if [ ! -L sym1.txt ] && [ ! -L sym2.txt ] && cmp -s sym1.txt sym2.txt; then
   pass=$((pass + 1))
@@ -192,7 +192,7 @@ check C sample.txt --posix '0,/alpha/p'
 check_w() {
   local extra=$1 expr=$2
   # shellcheck disable=SC2086
-  "$BIN/sed" $extra "$expr w_ours.out" sample.txt > o1 2> e1; rc1=$?
+  "$BIN/lsed" $extra "$expr w_ours.out" sample.txt > o1 2> e1; rc1=$?
   # shellcheck disable=SC2086
   /usr/bin/sed $extra "$expr w_gnu.out" sample.txt > o2 2> e2; rc2=$?
   if [ "$rc1" = "$rc2" ] && cmp -s o1 o2 && cmp -s w_ours.out w_gnu.out; then
@@ -295,10 +295,10 @@ check C sample.txt -s 'N;s/\n/+/' six.txt two.txt
 check C sample.txt 's/a/Q/;n;t e;s/$/!/;:e' six.txt
 check C sample.txt --debug 'N;P;D' six.txt two.txt
 
-out=$("$BIN/sed" --version); rc=$?
-[ "$rc" = 0 ] && [[ "$out" == sed* ]] && pass=$((pass + 1)) || {
+out=$("$BIN/lsed" --version); rc=$?
+[ "$rc" = 0 ] && [[ "$out" == lsed* ]] && pass=$((pass + 1)) || {
   fail=$((fail + 1))
-  echo "DIFF: sed --version: rc=$rc '$out'"
+  echo "DIFF: lsed --version: rc=$rc '$out'"
 }
 
 echo "$pass checks passed, $fail failed"

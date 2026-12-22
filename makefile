@@ -67,55 +67,55 @@ SAVE_FLAGS := \
 
 .PHONY: all generic shrinkwrap clean test
 
-all: bin/sed
+all: bin/lsed
 
-test: bin/sed
+test: bin/lsed
 	$(LISP) --dynamic-space-size $(COMPILE_DYNAMIC_SPACE_SIZE) --noinform --non-interactive --load tests/test-kernels.lisp
 	$(LISP) --script tests/test-repl.lisp
 	sh tests/test-gnu-cli.sh
 	bash tests/test-gnu-scripts.sh
 
-generic: bin/sed-generic
+generic: bin/lsed-generic
 
-shrinkwrap: bin/sed-shrinkwrap
+shrinkwrap: bin/lsed-shrinkwrap
 
-bin/sed: $(DEPS)
+bin/lsed: $(DEPS)
 	@mkdir -p bin
 	rm -f $@
 	$(LISP) $(COMPILE_LISPFLAGS) $(COMPILE_FLAGS)
 	SED_OUT=$@ SED_EXEC=1 $(LISP) $(LISPFLAGS) $(SAVE_FLAGS)
 
-bin/sed-generic: $(DEPS)
+bin/lsed-generic: $(DEPS)
 	@mkdir -p bin /tmp/sed-generic-fasl
 	rm -f $@
 	CONS_RE_NO_SIMD=1 SED_FASL_DIR=/tmp/sed-generic-fasl/ $(LISP) $(COMPILE_LISPFLAGS) $(COMPILE_FLAGS)
 	CONS_RE_NO_SIMD=1 SED_FASL_DIR=/tmp/sed-generic-fasl/ SED_OUT=$@ SED_EXEC=1 \
 		$(LISP) $(LISPFLAGS) $(SAVE_FLAGS)
 
-bin/sed.core: $(DEPS)
+bin/lsed.core: $(DEPS)
 	@mkdir -p bin
 	rm -f $@
 	$(LISP) $(COMPILE_LISPFLAGS) $(COMPILE_FLAGS)
 	SED_OUT=$@ SED_EXEC=0 $(LISP) $(LISPFLAGS) $(SAVE_FLAGS)
 
-bin/sed-shrinkwrap.s: bin/sed.core
+bin/lsed-shrinkwrap.s: bin/lsed.core
 	@test -f $(SBCL_ROOT)/tools-for-build/elftool.lisp || \
 		{ echo "elftool.lisp not found under SBCL_ROOT=$(SBCL_ROOT)" >&2; exit 1; }
 	$(LISP) --script $(SBCL_ROOT)/tools-for-build/elftool.lisp split $(ELFTOOL_FLAGS) \
-		bin/sed.core bin/sed-shrinkwrap.s
+		bin/lsed.core bin/lsed-shrinkwrap.s
 
-bin/sed-shrinkwrap-core.o: bin/sed-shrinkwrap.s
+bin/lsed-shrinkwrap-core.o: bin/lsed-shrinkwrap.s
 	@test -f $@
 
-bin/sed-shrinkwrap: bin/sed-shrinkwrap.s bin/sed-shrinkwrap-core.o
+bin/lsed-shrinkwrap: bin/lsed-shrinkwrap.s bin/lsed-shrinkwrap-core.o
 	@test -f $(SBCL_RT_DIR)/runtime.o || \
 		{ echo "Build runtime objects first: make -C $(SBCL_RT_DIR) sbcl" >&2; exit 1; }
 	$(CC) $(SHRINKWRAP_LDFLAGS) -o $@ \
-		bin/sed-shrinkwrap.s bin/sed-shrinkwrap-core.o \
+		bin/lsed-shrinkwrap.s bin/lsed-shrinkwrap-core.o \
 		$(SBCL_RT_OBJS) \
 		$(SHRINKWRAP_LIBS)
 
 clean:
-	rm -f bin/sed bin/sed-generic bin/sed-shrinkwrap \
-		bin/sed.core bin/sed-shrinkwrap.s bin/sed-shrinkwrap-core.o \
-		src/*.fasl
+	rm -f bin/lsed bin/lsed-generic bin/lsed-shrinkwrap \
+		bin/lsed.core bin/lsed-shrinkwrap.s bin/lsed-shrinkwrap-core.o \
+		*.fasl src/*.fasl

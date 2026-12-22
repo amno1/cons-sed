@@ -19,7 +19,7 @@ t() {
   local in=$1; shift
   local want got wc gc
   want=$(printf "$in" | LC_ALL=C bash -c 'exec -a sed "$0" "$@"' "$GNU" "$@" 2>&1); wc=$?
-  got=$(printf "$in" | LC_ALL=C bash -c 'exec -a sed "$0" "$@"' "$BIN/sed" "$@" 2>&1); gc=$?
+  got=$(printf "$in" | LC_ALL=C bash -c 'exec -a sed "$0" "$@"' "$BIN/lsed" "$@" 2>&1); gc=$?
   if [ "$want" = "$got" ] && [ "$wc" = "$gc" ]; then
     pass=$((pass + 1))
   else

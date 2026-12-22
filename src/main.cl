@@ -26,7 +26,7 @@
 
 ;; SIGTERM keeps SBCL's handler, so that the exit unwinds and removes the
 ;; temporary file of -i.
-(define-main ("sed" :reset-sigterm nil)
+(define-main ("lsed" :reset-sigterm nil)
   (let ((config (parse-cli-args (rest sb-ext:*posix-argv*))))
     (with-help-and-version (sed-config-action config)
       (run config))))

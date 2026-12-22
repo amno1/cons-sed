@@ -8,7 +8,7 @@
 #
 # Environment variables:
 #   DATA_DIR   directory holding corpora from make-bench-data.sh
-#   OUR_SED    path to consutils bin/sed
+#   OUR_SED    path to consutils bin/lsed
 #   GNU_SED    path to GNU sed
 #   RIPGSED    path to target/release/ripgsed
 #   RIPSED     path to target/release/ripsed
@@ -24,7 +24,7 @@ set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 DATA_DIR=${DATA_DIR:-/dev/shm/consutils-sed-bench}
-OUR_SED=${OUR_SED:-$(cd "$HERE/../../bin" && pwd)/sed}
+OUR_SED=${OUR_SED:-$(cd "$HERE/../../bin" && pwd)/lsed}
 GNU_SED=${GNU_SED:-/usr/bin/sed}
 RIPGSED=${RIPGSED:-$HOME/repos/sed/ripgsed/target/release/ripgsed}
 RIPSED=${RIPSED:-$HOME/repos/sed/ripsed/target/release/ripsed}

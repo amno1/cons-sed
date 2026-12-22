@@ -5,7 +5,7 @@
 ;;;;
 ;;;; Environment:
 ;;;;   IMPL         gnu | rgs-1t | rgs | cons-1t | cons
-;;;;   SED_BIN      path to bin/sed
+;;;;   SED_BIN      path to bin/lsed
 ;;;;   GNU_SED      path to GNU sed (default: /usr/bin/sed)
 ;;;;   RIPGSED_BIN  path to ripgsed (default: ~/repos/sed/ripgsed/target/release/ripgsed)
 ;;;;   LC_ALL       locale (default: C)
@@ -19,7 +19,7 @@
 (defvar *impl* (or (sb-ext:posix-getenv "IMPL") "cons"))
 (defvar *sed-bin*
   (or (sb-ext:posix-getenv "SED_BIN")
-      (namestring (truename (merge-pathnames "../../bin/sed" *here*)))))
+      (namestring (truename (merge-pathnames "../../bin/lsed" *here*)))))
 (defvar *gnu-sed* (or (sb-ext:posix-getenv "GNU_SED") "/usr/bin/sed"))
 (defvar *ripgsed-bin*
   (or (sb-ext:posix-getenv "RIPGSED_BIN")
