@@ -586,8 +586,8 @@ command with the addresses ADDR1 and ADDR2, which is NEGATED if it had a `!'.
 QUIET-P is true if the script is run with -n."
   (let ((delim (or (sr-next sr)
                    (%sr-error sr "unterminated 's' command"))))
-    (when (member delim '(#\Newline #\\))
-      (%sr-error sr "delimiter cannot be newline or backslash"))
+    (when (eql delim #\Newline)
+      (%sr-error sr "delimiter cannot be newline"))
     (let* ((pat (sr-read-delimited sr delim))
            (rep (sr-read-delimited sr delim :translate-n nil :brackets nil))
            (flags (%sr-read-subst-flags sr))
@@ -654,7 +654,9 @@ QUIET-P is true if the script is run with -n."
 
 (defun sr-read-y-cmd (sr addr1 addr2 negated)
   (let ((delim (or (sr-next sr)
-                   (error 'sed-script-error :message "unterminated 'y' command"))))
+                   (%sr-error sr "unterminated 'y' command"))))
+    (when (eql delim #\Newline)
+      (%sr-error sr "delimiter cannot be newline"))
     (let* ((src (sr-read-delimited sr delim :brackets nil :keep-escapes nil
                                             :what "'y' command"))
            (dst (sr-read-delimited sr delim :brackets nil :keep-escapes nil
@@ -689,7 +691,10 @@ QUIET-P is true if the script is run with -n."
                    ((char= next #\Newline) (vector-push-extend #\Newline out))
                    (t (vector-push-extend next out)))))
           (t (vector-push-extend ch out)))))
-    (codes-to-utf8-vector (map 'list #'char-code out) (sr-utf8 sr))))
+    (let ((str (coerce out 'simple-string)))
+      (if (sr-utf8 sr)
+          (to-octets str)
+          (string-bytes str)))))
 
 (defun sr-read-label-arg (sr)
   (sr-skip-hspaces sr)
@@ -989,7 +994,10 @@ or a UB8-VECTOR for `e command'."
                    (t (vector-push-extend #\\ out)
                       (vector-push-extend next out)))))
           (t (vector-push-extend ch out)))))
-    (codes-to-utf8-vector (map 'list #'char-code out) (sr-utf8 sr))))
+    (let ((str (coerce out 'simple-string)))
+      (if (sr-utf8 sr)
+          (to-octets str)
+          (string-bytes str)))))
 
 (defstruct (script-parse (:conc-name cp-) (:copier nil))
   "What is known while a script is compiled: the reader SR, the commands and
@@ -1065,6 +1073,8 @@ CP."
 (defun %parse-block-close (cp)
   "Read a `}' of the script of CP, and give the block it closes its end."
   (let ((sr (cp-sr cp)))
+    (when (or (cp-addr1 cp) (cp-addr2 cp) (cp-negated cp))
+      (%sr-error sr "`}' does not accept addresses"))
     (unless (cp-blocks cp)
       (%sr-error sr "unexpected '}'"))
     (sr-end-of-command sr)
@@ -1074,10 +1084,13 @@ CP."
 (defun %parse-label-def (cp)
   "Read the name of a `:' label of the script of CP, and define it as the next
 command."
-  (let ((name (sr-read-label-arg (cp-sr cp))))
-    (when (zerop (length name))
-      (%sr-error (cp-sr cp) "\":\" lacks a label"))
-    (setf (gethash name (cp-labels cp)) (fill-pointer (cp-cmds cp)))))
+  (let ((sr (cp-sr cp)))
+    (when (or (cp-addr1 cp) (cp-addr2 cp) (cp-negated cp))
+      (%sr-error sr "`:' does not accept addresses"))
+    (let ((name (sr-read-label-arg sr)))
+      (when (zerop (length name))
+        (%sr-error sr "\":\" lacks a label"))
+      (setf (gethash name (cp-labels cp)) (fill-pointer (cp-cmds cp))))))
 
 (defun %parse-branch (cp op)
   "Read a `b', `t' or `T' command OP of the script of CP."

@@ -1173,20 +1173,32 @@ of PROCESS-FD-MMAP-OR-READ."
                               last-file-p filename)
   "Process the regular file open as IN-FD, SIZE bytes long.  The other
 arguments are those of PROCESS-FD-MMAP-OR-READ.  Return its values."
-  (declare (type fixnum in-fd out-fd size threads))
-  (let ((partial-p (member (sed-program-fast-kind program)
-                           '(:head :tail :head-tail :trim-lines
-                             :quit-line :quit-regex))))
-    (if (zerop size)
-        (values 0 nil nil)
-        (multiple-value-bind (rc kind err)
-            (if (and (null state) last-file-p)
-                (%early-exit program in-fd out-fd size threads filename)
-                :continue)
-          (if (eq rc :continue)
-              (%dispatch-mapped program in-fd out-fd size threads state
-                                last-file-p filename partial-p)
-              (values rc kind err))))))
+  (declare (type fixnum in-fd out-fd size threads)
+           (sb-ext:muffle-conditions sb-ext:compiler-note))
+  (let* ((fkind (sed-program-fast-kind program))
+         (partial-p (member fkind
+                            '(:head :tail :head-tail :trim-lines
+                              :quit-line :quit-regex))))
+    (cond
+      ((zerop size)
+       (if (member fkind '(:filter-write :subst-write))
+           (multiple-value-bind (rc werr)
+               (dispatch-program program (null-sap) 0 out-fd
+                                 :threads threads
+                                 :state state
+                                 :last-file-p last-file-p
+                                 :filename filename)
+             (values rc (when werr :write) werr))
+           (values 0 nil nil)))
+      (t
+       (multiple-value-bind (rc kind err)
+           (if (and (null state) last-file-p)
+               (%early-exit program in-fd out-fd size threads filename)
+               :continue)
+         (if (eq rc :continue)
+             (%dispatch-mapped program in-fd out-fd size threads state
+                               last-file-p filename partial-p)
+             (values rc kind err)))))))
 
 (defun process-fd-mmap-or-read (program in-fd out-fd
                                 &key (threads (min 8 (ncpus)))

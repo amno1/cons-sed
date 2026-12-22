@@ -219,6 +219,7 @@
    #:*signal-usage-errors*)
   (:import-from #:conslib.io
    #:call-with-output-fd
+   #:full-pread-ub8
    #:full-write
    #:full-writev
    #:null-sap)

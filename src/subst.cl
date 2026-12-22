@@ -591,6 +591,83 @@ non-quiet `.+'), which reduce to a single transliteration pass."
           (:case-upper :upper)
           (:case-lower :lower))))))
 
+(declaim (inline %find-literal-sap))
+(defun %find-literal-sap (sap from limit literal pat-len rare-a rare-b case-fold)
+  "Find LITERAL (length PAT-LEN) in SAP[FROM..LIMIT), or return < 0."
+  (declare (type sb-sys:system-area-pointer sap)
+           (type fixnum from limit pat-len rare-a rare-b)
+           (type ub8-vector literal)
+           (optimize (speed 3) (safety 0)))
+  (if (= pat-len 1)
+      (let ((b0 (aref literal 0)))
+        (declare (type (unsigned-byte 8) b0))
+        (if (and case-fold (<= 97 b0 122))
+            (simd-find-bytes2-u8-sap-forward sap from limit b0 (- b0 32))
+            (simd-find-u8-sap-forward sap from limit b0)))
+      (simd-find-literal-sap-forward sap from limit literal rare-a rare-b case-fold)))
+
+(defparameter *cr-lut-u8-table-cache*
+  (make-hash-table :test 'eq :weakness :key :synchronized t))
+
+(declaim (ftype (function ((simple-array (unsigned-byte 8) (128)) boolean)
+                          (simple-array (unsigned-byte 8) (256)))
+                %cr-lut-u8-table))
+(defun %cr-lut-u8-table (wide negate-p)
+  "Collapse a 128-byte (64B lo + 64B hi) charset-run nibble LUT into a 256-byte
+lookup table (#x80 on match, 0 on miss), cached by (WIDE . NEGATE-P)."
+  (declare (type (simple-array (unsigned-byte 8) (128)) wide)
+           (type boolean negate-p)
+           (optimize (speed 3) (safety 0)))
+  (let ((cached (gethash wide *cr-lut-u8-table-cache*)))
+    (when cached
+      (let ((hit (if negate-p (cdr cached) (car cached))))
+        (when hit
+          (return-from %cr-lut-u8-table hit)))))
+  (let ((tbl (make-array 256 :element-type '(unsigned-byte 8) :initial-element 0)))
+    (dotimes (b 256)
+      (let ((in-set (plusp (logand (aref wide (logand b #x0f))
+                                   (aref wide (+ 64 (ash b -4)))))))
+        (when (if negate-p (not in-set) in-set)
+          (setf (aref tbl b) #x80))))
+    (let ((cell (or (gethash wide *cr-lut-u8-table-cache*)
+                    (setf (gethash wide *cr-lut-u8-table-cache*) (cons nil nil)))))
+      (if negate-p
+          (setf (cdr cell) tbl)
+          (setf (car cell) tbl)))
+    tbl))
+
+(defparameter *utf8-ascii-u8-table-cache*
+  (make-hash-table :test 'eq :weakness :key :synchronized t))
+
+(declaim (ftype (function (charset-run) (simple-array (unsigned-byte 8) (256)))
+                %utf8-ascii-u8-table))
+(defun %utf8-ascii-u8-table (cr)
+  "Build a 256-byte lookup table (#x80 on ASCII match, 0 on miss or >= 128)
+from CR's ASCII-LO and ASCII-HI masks, cached by CR identity."
+  (declare (type charset-run cr)
+           (optimize (speed 3) (safety 0)))
+  (or (gethash cr *utf8-ascii-u8-table-cache*)
+      (let ((tbl (make-array 256 :element-type '(unsigned-byte 8) :initial-element 0))
+            (lo (cr-ascii-lo cr))
+            (hi (cr-ascii-hi cr)))
+        (declare (type (unsigned-byte 64) lo hi))
+        (dotimes (b 64)
+          (when (logbitp b lo)
+            (setf (aref tbl b) #x80))
+          (when (logbitp b hi)
+            (setf (aref tbl (+ b 64)) #x80)))
+        (setf (gethash cr *utf8-ascii-u8-table-cache*) tbl))))
+
+(defmacro %swar-pack-u8-lut (tbl sap-expr base-expr)
+  `(logior (aref ,tbl (sb-sys:sap-ref-8 ,sap-expr ,base-expr))
+           (ash (aref ,tbl (sb-sys:sap-ref-8 ,sap-expr (+ ,base-expr 1))) 8)
+           (ash (aref ,tbl (sb-sys:sap-ref-8 ,sap-expr (+ ,base-expr 2))) 16)
+           (ash (aref ,tbl (sb-sys:sap-ref-8 ,sap-expr (+ ,base-expr 3))) 24)
+           (ash (aref ,tbl (sb-sys:sap-ref-8 ,sap-expr (+ ,base-expr 4))) 32)
+           (ash (aref ,tbl (sb-sys:sap-ref-8 ,sap-expr (+ ,base-expr 5))) 40)
+           (ash (aref ,tbl (sb-sys:sap-ref-8 ,sap-expr (+ ,base-expr 6))) 48)
+           (ash (aref ,tbl (sb-sys:sap-ref-8 ,sap-expr (+ ,base-expr 7))) 56)))
+
 (defun build-subst-spec (regexp replacement &key global-p quiet-p print-p
                                                  (nth 1) (line-delim 10)
                                                  (utf8 t) posix write-file exec-p)
@@ -599,7 +676,12 @@ non-quiet `.+'), which reduce to a single transliteration pass."
       (parse-replacement-template replacement :utf8 utf8 :posix posix)
     (let* ((lit (pure-literal-p regexp line-delim))
            (cr (unless lit (build-charset-run regexp line-delim)))
-           (es (unless (or lit cr) (build-eol-suffix regexp line-delim)))
+           (es (unless (or lit cr)
+                 (let ((cand (build-eol-suffix regexp line-delim)))
+                   (unless (and cand global-p
+                                (zerop (length (es-lit cand)))
+                                (zerop (es-min-prefix cand)))
+                     cand))))
            (wcase (unless lit
                     (%whole-line-case-mode regexp rep-ops dynamic-p quiet-p
                                            print-p utf8 nth write-file exec-p)))
@@ -754,11 +836,15 @@ charset run needs."
         ,@(when (eq kind :neg-range)
             `((delim-v (%broadcast-8/tier ,tier delim))))
         ,@(when need-lut
-            `((tables (sb-sys:vector-sap
-                       (the (simple-array (unsigned-byte 8) (128)) wide)))
-              (low (%load-8/tier ,tier tables 0))
-              (high (%load-8/tier ,tier tables 64))
-              (nibble (%broadcast-8/tier ,tier 15))))))))
+            (if (eq tier :swar)
+                `((u8-tbl (%cr-lut-u8-table
+                           (the (simple-array (unsigned-byte 8) (128)) wide)
+                           ,(eq kind :neg-lut))))
+                `((tables (sb-sys:vector-sap
+                           (the (simple-array (unsigned-byte 8) (128)) wide)))
+                  (low (%load-8/tier ,tier tables 0))
+                  (high (%load-8/tier ,tier tables 64))
+                  (nibble (%broadcast-8/tier ,tier 15)))))))))
 
 (defmacro %cr-simd-tail/tier (tier kind rep-mode width wbits)
   "Match the last bytes that do not fill a vector, with an overlapping load
@@ -791,20 +877,21 @@ run, whole words first and then the tail."
   (let ((width (the fixnum (tier-width tier)))
         (wbits (tier-mask-bits tier))
         (shift (the (integer 0 3) (tier-lane-shift tier))))
-    (when (and (plusp width)
-               (not (and (eq tier :swar) (member kind '(:pos-lut :neg-lut)))))
+    (when (plusp width)
       `(when (>= (- chunk-end chunk-start) ,width)
-         (,@(if (member kind '(:pos-lut :neg-lut))
+         (,@(if (and (not (eq tier :swar)) (member kind '(:pos-lut :neg-lut)))
                 `(sb-sys:with-pinned-objects (wide))
                 `(progn))
           (let* (,@(%cr-simd-bindings/tier tier kind))
             ,@(when (member kind '(:range :range2 :neg-range))
                 `((declare (ignorable zero-v))))
             (loop while (<= (+ i ,width) chunk-end)
-                  do (let* ((m (%cr-match-mask/tier
-                                ,tier ,kind (%load-8/tier ,tier in-sap i)
-                                lo0-v span0-v lo1-v span1-v
-                                t0 t1 delim-v low high nibble zero-v))
+                  do (let* ((m ,(if (and (eq tier :swar) (member kind '(:pos-lut :neg-lut)))
+                                    '(%swar-pack-u8-lut u8-tbl in-sap i)
+                                    `(%cr-match-mask/tier
+                                      ,tier ,kind (%load-8/tier ,tier in-sap i)
+                                      lo0-v span0-v lo1-v span1-v
+                                      t0 t1 delim-v low high nibble zero-v)))
                             (prev-m (logior (ldb (byte ,wbits 0) (ash m ,(ash 1 shift)))
                                             (ash (the bit in-run) ,(if (= shift 3) 7 0))))
                             (edges (logxor m prev-m)))
@@ -942,9 +1029,8 @@ over the chunk, with the replacement of REP-MODE: :EMPTY, :BYTE or :GENERAL."
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (defun %cr-tier-kinds (tier)
-    (if (eq tier :swar)
-        '(:range :range2 :neg-bytes2 :neg-range)
-        '(:range :range2 :pos-lut :neg-bytes2 :neg-range :neg-lut)))
+    (declare (ignore tier))
+    '(:range :range2 :pos-lut :neg-bytes2 :neg-range :neg-lut))
 
   (defun %cr-leaf-name (kind rep-mode tier)
     (intern (format nil "%SED-SUBST-CR-FUSED-~A-~A/~A"
@@ -1012,8 +1098,7 @@ over the chunk, with the replacement of REP-MODE: :EMPTY, :BYTE or :GENERAL."
                                      pkg))
                      (f-gen (intern (format nil "%SED-SUBST-CR-FUSED-GENERAL/~A"
                                             (symbol-name tier))
-                                    pkg))
-                     (f-scalar (%tier-fn-name '%sed-subst-cr-fused :scalar)))
+                                    pkg)))
                  `(defun ,fn-name (cr in-sap chunk-start chunk-end slab registers
                                    dynamic-rep-p utf8 rep-bytes rep-len rep0 rep-ops
                                    lo0 span0 hi0 lo1 span1 hi1 b0 b1 delim wide)
@@ -1032,12 +1117,7 @@ over the chunk, with the replacement of REP-MODE: :EMPTY, :BYTE or :GENERAL."
                               (return-from ,fn-name
                                 (%sed-subst-cr-swar-syntax
                                  syn in-sap chunk-start chunk-end slab registers
-                                 dynamic-rep-p utf8 rep-bytes rep-len rep0 rep-ops delim)))
-                            (when (member (cr-kind cr) '(:pos-lut :neg-lut))
-                              (return-from ,fn-name
-                                (,f-scalar cr in-sap chunk-start chunk-end slab registers
-                                           dynamic-rep-p utf8 rep-bytes rep-len rep0 rep-ops
-                                           lo0 span0 hi0 lo1 span1 hi1 b0 b1 delim wide))))))
+                                 dynamic-rep-p utf8 rep-bytes rep-len rep0 rep-ops delim))))))
                     (cond
                       ((and (not dynamic-rep-p) (= rep-len 0))
                        (,f-empty cr in-sap chunk-start chunk-end slab registers
@@ -1268,27 +1348,47 @@ byte."
                                (%utf8-step-scalar-until
                                 ,syntax-mode ,rep-mode block-end)))))))))
       (:swar
-       (when (member syntax-mode '(:word :not-word :space :not-space))
-         `(when (>= (- chunk-end chunk-start) 8)
-            (let ((delim-v (%broadcast-8/tier :swar delim)))
-              (declare (type (unsigned-byte 64) delim-v))
-              (loop while (<= (+ i 8) chunk-end)
-                    do (let ((v (sb-sys:sap-ref-64 in-sap i)))
-                         (declare (type (unsigned-byte 64) v))
-                         (if (zerop (%nonascii-mask-8/tier :swar v))
-                             (let* ((m (%swar-utf8-syntax-ascii-mask ,syntax-mode v delim-v))
-                                    (prev-m (logior (ldb (byte 64 0) (ash m 8))
-                                                    (ash (the bit in-run) 7)))
-                                    (edges (logxor m prev-m)))
-                               (declare (type (unsigned-byte 64) m prev-m edges))
-                               (when (plusp edges)
-                                 (%run-step-edges/tier :swar %utf8-emit-match ,rep-mode
-                                                       i edges))
-                               (incf i 8))
-                             (let ((block-end (+ i 8)))
-                               (declare (type fixnum block-end))
-                               (%utf8-step-scalar-until
-                                ,syntax-mode ,rep-mode block-end)))))))))
+       (if (member syntax-mode '(:classes :not-classes))
+           `(when (>= (- chunk-end chunk-start) 8)
+              (let ((ascii-tbl (%utf8-ascii-u8-table cr)))
+                (declare (type (simple-array (unsigned-byte 8) (256)) ascii-tbl))
+                (loop while (<= (+ i 8) chunk-end)
+                      do (let ((v (sb-sys:sap-ref-64 in-sap i)))
+                           (declare (type (unsigned-byte 64) v))
+                           (if (zerop (%nonascii-mask-8/tier :swar v))
+                               (let* ((m (%swar-pack-u8-lut ascii-tbl in-sap i))
+                                      (prev-m (logior (ldb (byte 64 0) (ash m 8))
+                                                      (ash (the bit in-run) 7)))
+                                      (edges (logxor m prev-m)))
+                                 (declare (type (unsigned-byte 64) m prev-m edges))
+                                 (when (plusp edges)
+                                   (%run-step-edges/tier :swar %utf8-emit-match ,rep-mode
+                                                         i edges))
+                                 (incf i 8))
+                               (let ((block-end (+ i 8)))
+                                 (declare (type fixnum block-end))
+                                 (%utf8-step-scalar-until
+                                  ,syntax-mode ,rep-mode block-end)))))))
+           `(when (>= (- chunk-end chunk-start) 8)
+              (let ((delim-v (%broadcast-8/tier :swar delim)))
+                (declare (type (unsigned-byte 64) delim-v))
+                (loop while (<= (+ i 8) chunk-end)
+                      do (let ((v (sb-sys:sap-ref-64 in-sap i)))
+                           (declare (type (unsigned-byte 64) v))
+                           (if (zerop (%nonascii-mask-8/tier :swar v))
+                               (let* ((m (%swar-utf8-syntax-ascii-mask ,syntax-mode v delim-v))
+                                      (prev-m (logior (ldb (byte 64 0) (ash m 8))
+                                                      (ash (the bit in-run) 7)))
+                                      (edges (logxor m prev-m)))
+                                 (declare (type (unsigned-byte 64) m prev-m edges))
+                                 (when (plusp edges)
+                                   (%run-step-edges/tier :swar %utf8-emit-match ,rep-mode
+                                                         i edges))
+                                 (incf i 8))
+                               (let ((block-end (+ i 8)))
+                                 (declare (type fixnum block-end))
+                                 (%utf8-step-scalar-until
+                                  ,syntax-mode ,rep-mode block-end)))))))))
       (:scalar nil))))
 
 (defmacro %utf8-syntax-loop/tier (tier syntax-mode rep-mode)
@@ -1313,7 +1413,6 @@ two the output is written to a buffer directly."
 (defmacro %define-sed-subst-utf8-syntax-tiers ()
   (let* ((pkg (symbol-package 'sed-subst-utf8-syntax-chunk))
          (modes '(:word :not-word :space :not-space :classes :not-classes))
-         (swar-modes '(:word :not-word :space :not-space))
          (rep-modes '(:empty :byte :general)))
     (flet ((mode-fn (tier rep-mode syn)
              (intern (format nil "%SED-SUBST-UTF8-~A-~A/~A"
@@ -1328,17 +1427,17 @@ two the output is written to a buffer directly."
                      pkg)))
       `(progn
          ,@(loop for tier in (compiled-tiers)
-                 for tier-modes = (if (eq tier :swar) swar-modes modes)
                  append
                  (loop for rep-mode in rep-modes
                        append
-                       (loop for syn in tier-modes
+                       (loop for syn in modes
                              collect
                              `(defun ,(mode-fn tier rep-mode syn)
-                                  (in-sap chunk-start chunk-end slab registers
+                                  (cr in-sap chunk-start chunk-end slab registers
                                    dynamic-rep-p rep-bytes rep0 rep-ops
                                    wide ascii-lo ascii-hi class-mask delim)
-                                (declare (type sb-sys:system-area-pointer in-sap)
+                                (declare (type charset-run cr)
+                                         (type sb-sys:system-area-pointer in-sap)
                                          (type fixnum chunk-start chunk-end class-mask)
                                          (type out-slab slab)
                                          (type fixnum-vector registers)
@@ -1347,12 +1446,11 @@ two the output is written to a buffer directly."
                                          (type simple-vector rep-ops)
                                          (type (simple-array (unsigned-byte 8) (128)) wide)
                                          (type (unsigned-byte 64) ascii-lo ascii-hi)
-                                         (ignorable dynamic-rep-p rep-bytes rep0 rep-ops
+                                         (ignorable cr dynamic-rep-p rep-bytes rep0 rep-ops
                                                     wide class-mask delim)
                                          (optimize (speed 3) (safety 0) (debug 0)))
                                 (%utf8-syntax-loop/tier ,tier ,syn ,rep-mode)))))
          ,@(loop for tier in (compiled-tiers)
-                 for tier-modes = (if (eq tier :swar) swar-modes modes)
                  append
                  (loop for rep-mode in rep-modes
                        collect
@@ -1372,20 +1470,11 @@ two the output is written to a buffer directly."
                                    (type (unsigned-byte 64) ascii-lo ascii-hi)
                                    (optimize (speed 3) (safety 0) (debug 0)))
                           (ecase (cr-utf8-syntax cr)
-                            ,@(loop for syn in tier-modes
+                            ,@(loop for syn in modes
                                     collect `(,syn (,(mode-fn tier rep-mode syn)
-                                                    in-sap chunk-start chunk-end slab registers
+                                                    cr in-sap chunk-start chunk-end slab registers
                                                     dynamic-rep-p rep-bytes rep0 rep-ops
-                                                    wide ascii-lo ascii-hi class-mask delim)))
-                            ,@(when (eq tier :swar)
-                                `((:classes (,(mode-fn :scalar rep-mode :classes)
-                                             in-sap chunk-start chunk-end slab registers
-                                             dynamic-rep-p rep-bytes rep0 rep-ops
-                                             wide ascii-lo ascii-hi class-mask delim))
-                                  (:not-classes (,(mode-fn :scalar rep-mode :not-classes)
-                                                 in-sap chunk-start chunk-end slab registers
-                                                 dynamic-rep-p rep-bytes rep0 rep-ops
-                                                 wide ascii-lo ascii-hi class-mask delim))))))))
+                                                    wide ascii-lo ascii-hi class-mask delim)))))))
          ,@(loop for tier in (compiled-tiers)
                  for fn-name = (%tier-fn-name 'sed-subst-utf8-syntax-chunk tier)
                  collect
@@ -1500,32 +1589,43 @@ Returns >= 0 on match, -1 on miss, or -(p + 3) <= -3 on JIT fail-skip."
                 line-start line-content-end
                 line-content-end registers))
 
+(defmacro do-delimiter-masks/tier (tier (mask base) (sap i end delim) &body body)
+  "Run BODY with MASK a lane mask of where the byte DELIM is in the vector/word
+of the memory at the SAP that begins at BASE, for each whole vector/word from
+the variable I to END.  I is advanced to where they end."
+  (let ((width (the fixnum (tier-width tier)))
+        (delim-v (gensym "DELIM-V")))
+    (when (plusp width)
+      `(when (>= (- ,end ,i) ,width)
+         (let ((,delim-v (%broadcast-8/tier ,tier ,delim)))
+           (loop while (<= (+ ,i ,width) ,end)
+                 do (let ((,mask (the (unsigned-byte 64)
+                                      (%mask-8=/tier ,tier (%load-8/tier ,tier ,sap ,i)
+                                                     ,delim-v)))
+                          (,base ,i))
+                      (declare (type (unsigned-byte 64) ,mask)
+                               (type fixnum ,base))
+                      ,@body)
+                    (incf ,i ,width)))))))
+
+(defmacro do-delimiter-masks ((mask base) (sap i end delim) &body body)
+  `(do-delimiter-masks/tier ,(simd-tier) (,mask ,base) (,sap ,i ,end ,delim) ,@body))
+
 (defmacro do-delimiters/tier (tier (pos sap i end delim) &body body)
   "Run BODY with POS bound to each position of the byte DELIM in the memory at
 the SAP from the variable I to END, in order.  I is advanced to END.  The
 bytes are searched a vector/word at a time for TIER."
-  (let ((width (the fixnum (tier-width tier)))
-        (shift (the (integer 0 3) (tier-lane-shift tier)))
-        (delim-v (gensym "DELIM-V"))
-        (mask (gensym "M")))
+  (let ((shift (the (integer 0 3) (tier-lane-shift tier)))
+        (mask (gensym "M"))
+        (base (gensym "BASE")))
     `(progn
-       ,@(when (plusp width)
-           `((when (>= (- ,end ,i) ,width)
-               (let ((,delim-v (%broadcast-8/tier ,tier ,delim)))
-                 (loop while (<= (+ ,i ,width) ,end)
-                       do (let ((,mask (the (unsigned-byte 64)
-                                            (%mask-8=/tier ,tier (%load-8/tier ,tier ,sap ,i)
-                                                           ,delim-v))))
-                            (declare (type (unsigned-byte 64) ,mask))
-                            (loop while (plusp ,mask)
-                                  do (let ((,pos (+ ,i (ash (the (mod 64)
-                                                                (ftzcnt ,mask))
-                                                           ,(- shift)))))
-                                       (declare (type fixnum ,pos))
-                                       ,@body
-                                       (setf ,mask (logand ,mask
-                                                           (1- ,mask))))))
-                          (incf ,i ,width))))))
+       (do-delimiter-masks/tier ,tier (,mask ,base) (,sap ,i ,end ,delim)
+         (loop while (plusp ,mask)
+               do (let ((,pos (+ ,base (ash (the (mod 64) (ftzcnt ,mask))
+                                            ,(- shift)))))
+                    (declare (type fixnum ,pos))
+                    ,@body
+                    (setf ,mask (logand ,mask (1- ,mask))))))
        (loop while (< ,i ,end)
              do (when (= (sb-sys:sap-ref-8 ,sap ,i) ,delim)
                   (let ((,pos ,i))
@@ -1702,14 +1802,7 @@ out of the REGISTERS, and otherwise it is REP-BYTES."
 (defmacro %chunk-find-lit (from limit)
   "Find the literal of the substitution in the memory from FROM, and before
 LIMIT.  Return where it starts, or a negative number."
-  `(if (= pat-len 1)
-       (let ((b0 (aref literal 0)))
-         (declare (type (unsigned-byte 8) b0))
-         (if (and case-fold (<= 97 b0 122))
-             (simd-find-bytes2-u8-sap-forward in-sap ,from ,limit b0 (- b0 32))
-             (simd-find-u8-sap-forward in-sap ,from ,limit b0)))
-       (simd-find-literal-sap-forward in-sap ,from ,limit literal rare-a rare-b
-                                      case-fold)))
+  `(%find-literal-sap in-sap ,from ,limit literal pat-len rare-a rare-b case-fold))
 
 (defmacro %chunk-flush-tail ()
   "Add what the chunk has left after CURSOR to the slab, or hand the chunk on
@@ -2180,17 +2273,9 @@ CHUNK-START to CHUNK-END."
     (declare (type ub8-vector literal)
              (type fixnum pat-len limit))
     (when (< chunk-start limit)
-      (>= (if (= pat-len 1)
-              (let ((b0 (aref literal 0)))
-                (declare (type (unsigned-byte 8) b0))
-                (if (and (sspec-case-fold spec) (<= 97 b0 122))
-                    (simd-find-bytes2-u8-sap-forward
-                     in-sap chunk-start limit b0 (- b0 32))
-                    (simd-find-u8-sap-forward in-sap chunk-start limit b0)))
-              (simd-find-literal-sap-forward in-sap chunk-start limit
-                                             literal (sspec-rare-a spec)
-                                             (sspec-rare-b spec)
-                                             (sspec-case-fold spec)))
+      (>= (%find-literal-sap in-sap chunk-start limit literal pat-len
+                             (sspec-rare-a spec) (sspec-rare-b spec)
+                             (sspec-case-fold spec))
           0))))
 
 (defun %check-regexp (spec in-sap chunk-start chunk-end registers)
@@ -2298,7 +2383,8 @@ of the memory at IN-SAP.  REGISTERS holds the match.  Nothing is written."
 
 (defun sed-patch-in-place-chunk (spec sap chunk-start chunk-end)
   "Patch equal-length literal matches directly inside writable SAP[CHUNK-START..CHUNK-END).
-Returns the number of replacements applied."
+Returns the number of replacements applied (or the chunk byte length when
+single-byte global replacement takes the SIMD fast path)."
   (declare (type subst-spec spec)
            (type sb-sys:system-area-pointer sap)
            (type fixnum chunk-start chunk-end)
@@ -2323,16 +2409,8 @@ Returns the number of replacements applied."
       (return-from sed-patch-in-place-chunk
         (the fixnum (- chunk-end chunk-start))))
     (loop while (< pos lit-limit)
-          for hit of-type fixnum = (if (= pat-len 1)
-                                       (let ((b0 (aref literal 0)))
-                                         (declare (type (unsigned-byte 8) b0))
-                                         (if (and case-fold (<= 97 b0 122))
-                                             (simd-find-bytes2-u8-sap-forward
-                                              sap pos lit-limit b0 (- b0 32))
-                                             (simd-find-u8-sap-forward sap pos lit-limit b0)))
-                                       (simd-find-literal-sap-forward
-                                        sap pos lit-limit
-                                        literal rare-a rare-b case-fold))
+          for hit of-type fixnum = (%find-literal-sap sap pos lit-limit literal pat-len
+                                                      rare-a rare-b case-fold)
           while (>= hit 0)
           do (sb-kernel:copy-ub8-to-system-area rep-bytes 0 sap hit pat-len)
              (incf count)
@@ -2843,19 +2921,13 @@ searching the bytes with SIMD."
          (case-fold (re-case-fold regexp))
          (rare-a (pf-rare-a pf))
          (rare-b (pf-rare-b pf))
-         (b0 (aref lit 0))
          (lit-limit (if (= pat-len 1) end (- (+ end 1) pat-len)))
          (pos start))
     (declare (type fixnum pat-len rare-a rare-b lit-limit pos)
-             (type (unsigned-byte 8) b0 delim))
+             (type (unsigned-byte 8) delim))
     (loop while (< pos lit-limit)
-          for hit of-type fixnum =
-            (if (= pat-len 1)
-                (if (and case-fold (<= 97 b0 122))
-                    (simd-find-bytes2-u8-sap-forward sap pos lit-limit b0 (- b0 32))
-                    (simd-find-u8-sap-forward sap pos lit-limit b0))
-                (simd-find-literal-sap-forward sap pos lit-limit lit rare-a rare-b
-                                               case-fold))
+          for hit of-type fixnum = (%find-literal-sap sap pos lit-limit lit pat-len
+                                                      rare-a rare-b case-fold)
           do (when (< hit 0)
                (return))
              (multiple-value-bind (line-start text-end rec-end)
@@ -3044,23 +3116,10 @@ candidate with SIMD, then match only the line of the candidate."
                 (let ((i start)
                       (j 0))
                   (declare (type fixnum i j))
+                  #+#.(cl:if (cl:eq sb-c:*backend-byte-order* :little-endian) '(and) '(or))
                   (loop while (<= (+ i 8) end)
-                        do (setf (sb-sys:sap-ref-8 dst j)
-                                 (aref lut (sb-sys:sap-ref-8 sap i))
-                                 (sb-sys:sap-ref-8 dst (+ j 1))
-                                 (aref lut (sb-sys:sap-ref-8 sap (+ i 1)))
-                                 (sb-sys:sap-ref-8 dst (+ j 2))
-                                 (aref lut (sb-sys:sap-ref-8 sap (+ i 2)))
-                                 (sb-sys:sap-ref-8 dst (+ j 3))
-                                 (aref lut (sb-sys:sap-ref-8 sap (+ i 3)))
-                                 (sb-sys:sap-ref-8 dst (+ j 4))
-                                 (aref lut (sb-sys:sap-ref-8 sap (+ i 4)))
-                                 (sb-sys:sap-ref-8 dst (+ j 5))
-                                 (aref lut (sb-sys:sap-ref-8 sap (+ i 5)))
-                                 (sb-sys:sap-ref-8 dst (+ j 6))
-                                 (aref lut (sb-sys:sap-ref-8 sap (+ i 6)))
-                                 (sb-sys:sap-ref-8 dst (+ j 7))
-                                 (aref lut (sb-sys:sap-ref-8 sap (+ i 7))))
+                        do (setf (sb-sys:sap-ref-64 dst j)
+                                 (%swar-pack-u8-lut lut sap i))
                            (incf i 8)
                            (incf j 8))
                   (loop while (< i end)
@@ -3978,28 +4037,6 @@ released as it is written if RELEASE-MMAP-P.  Return a write errno, or NIL."
                   (%bp-run bp k))))))
       (release-workers lease))))
 
-(defmacro do-delimiter-masks/tier (tier (mask base) (sap i end delim) &body body)
-  "Run BODY with MASK a lane mask of where the byte DELIM is in the vector/word
-of the memory at the SAP that begins at BASE, for each whole vector/word from
-the variable I to END.  I is advanced to where they end."
-  (let ((width (the fixnum (tier-width tier)))
-        (delim-v (gensym "DELIM-V")))
-    (when (plusp width)
-      `(when (>= (- ,end ,i) ,width)
-         (let ((,delim-v (%broadcast-8/tier ,tier ,delim)))
-           (loop while (<= (+ ,i ,width) ,end)
-                 do (let ((,mask (the (unsigned-byte 64)
-                                      (%mask-8=/tier ,tier (%load-8/tier ,tier ,sap ,i)
-                                                     ,delim-v)))
-                          (,base ,i))
-                      (declare (type (unsigned-byte 64) ,mask)
-                               (type fixnum ,base))
-                      ,@body)
-                    (incf ,i ,width)))))))
-
-(defmacro do-delimiter-masks ((mask base) (sap i end delim) &body body)
-  `(do-delimiter-masks/tier ,(simd-tier) (,mask ,base) (,sap ,i ,end ,delim) ,@body))
-
 (defmacro select-in-mask/tier (tier (m cnt base) (rem line-start) (slab in-sap step)
                                &body after-select)
   "Select the lines of `start~step' that end in a vector/word, and add them to
@@ -4422,15 +4459,8 @@ prints the lines it changes."
              (type fixnum pat-len rare-a rare-b pos cursor lit-limit)
              (type (unsigned-byte 8) delim))
     (macrolet ((find-lit (from limit)
-                 `(if (= pat-len 1)
-                      (let ((b0 (aref literal 0)))
-                        (declare (type (unsigned-byte 8) b0))
-                        (if (and case-fold (<= 97 b0 122))
-                            (simd-find-bytes2-u8-sap-forward
-                             in-sap ,from ,limit b0 (- b0 32))
-                            (simd-find-u8-sap-forward in-sap ,from ,limit b0)))
-                      (simd-find-literal-sap-forward
-                       in-sap ,from ,limit literal rare-a rare-b case-fold)))
+                 `(%find-literal-sap in-sap ,from ,limit literal pat-len
+                                     rare-a rare-b case-fold))
                (emit-replacement-to-aux (ms me)
                  `(if dynamic-rep-p
                       (progn
@@ -4832,29 +4862,21 @@ starting from ENTRY-ACTIVE. Returns updated EXIT-ACTIVE state."
         (emit-span cursor ce (if active (not neg) neg)))
       active)))
 
-(defun sed-regex-range-subst-sap (re1 re2 neg spec sap len out-fd
-                                  &key (threads (min 8 (ncpus)))
-                                       release-mmap-p)
-  "Parallel `/RE1/,/RE2/s///` execution over SAP[0..LEN) using 2-state range
-resolution in Pass 1 and double-buffered parallel waves in Pass 2."
+(defun %run-regex-range-sap (re1 re2 delim sap len out-fd threads release-mmap-p
+                             nregs chunk-fn)
+  "Shared serial/parallel 2-address regex range driver for /RE1/,/RE2/."
   (declare (type compiled-regexp re1 re2)
-           (type subst-spec spec)
+           (type (unsigned-byte 8) delim)
            (type sb-sys:system-area-pointer sap)
-           (type fixnum len out-fd threads)
+           (type fixnum len out-fd threads nregs)
+           (type function chunk-fn)
            (sb-ext:muffle-conditions sb-ext:compiler-note))
   (when (<= len 0)
-    (return-from sed-regex-range-subst-sap nil))
-  (let* ((delim (sspec-line-delim spec))
-         (workers (max 1 threads))
+    (return-from %run-regex-range-sap nil))
+  (let* ((workers (max 1 threads))
          (chunks (compute-line-chunks sap len workers delim :start 0))
-         (nchunks (length chunks))
-         (nregs (max (length (make-regexp-registers re1))
-                     (length (make-regexp-registers re2))
-                     (if (sspec-regex-p spec)
-                         (length (make-regexp-registers (sspec-regexp spec)))
-                         2))))
-    (declare (type (unsigned-byte 8) delim)
-             (type fixnum workers nchunks nregs)
+         (nchunks (length chunks)))
+    (declare (type fixnum workers nchunks)
              (type simple-vector chunks))
     (if (or (= nchunks 1) (<= workers 1))
         (let ((slab (make-out-slab
@@ -4866,10 +4888,9 @@ resolution in Pass 1 and double-buffered parallel waves in Pass 2."
           (dotimes (i nchunks nil)
             (let ((r (svref chunks i)))
               (slab-reset slab)
-              (setf active (sed-regex-range-subst-chunk
-                            re1 re2 neg spec sap (car r) (cdr r) active slab regs))
+              (setf active (funcall chunk-fn sap (car r) (cdr r) active slab regs))
               (let ((werr (%flush-slab out-fd slab)))
-                (when werr (return-from sed-regex-range-subst-sap werr)))
+                (when werr (return-from %run-regex-range-sap werr)))
               (when release-mmap-p
                 (setf released-to (%release-mmap-prefix sap released-to (cdr r)))))))
         (let* ((entries (%resolve-regex-range-entries re1 re2 sap chunks delim workers))
@@ -4880,10 +4901,28 @@ resolution in Pass 1 and double-buffered parallel waves in Pass 2."
            sap 0 len delim workers out-fd
            (lambda () (make-array nregs :element-type 'fixnum :initial-element -1))
            (lambda (s cs ce slab regs)
-             (sed-regex-range-subst-chunk
-              re1 re2 neg spec s cs ce (gethash cs entry-map) slab regs))
+             (funcall chunk-fn s cs ce (gethash cs entry-map) slab regs))
            :release-mmap-p release-mmap-p
            :pre-chunks chunks)))))
+
+(defun sed-regex-range-subst-sap (re1 re2 neg spec sap len out-fd
+                                  &key (threads (min 8 (ncpus)))
+                                       release-mmap-p)
+  "Parallel `/RE1/,/RE2/s///` execution over SAP[0..LEN) using 2-state range
+resolution in Pass 1 and double-buffered parallel waves in Pass 2."
+  (declare (type compiled-regexp re1 re2)
+           (type subst-spec spec)
+           (type sb-sys:system-area-pointer sap)
+           (type fixnum len out-fd threads))
+  (%run-regex-range-sap
+   re1 re2 (sspec-line-delim spec) sap len out-fd threads release-mmap-p
+   (max (length (make-regexp-registers re1))
+        (length (make-regexp-registers re2))
+        (if (sspec-regex-p spec)
+            (length (make-regexp-registers (sspec-regexp spec)))
+            2))
+   (lambda (s cs ce entry-active slab regs)
+     (sed-regex-range-subst-chunk re1 re2 neg spec s cs ce entry-active slab regs))))
 
 (defun sed-regex-range-filter-chunk (re1 re2 keep-active sap cs ce entry-active slab regs)
   "Execute `/RE1/,/RE2/d` or `-n '/RE1/,/RE2/p'` over line-aligned SAP[CS..CE).
@@ -4948,47 +4987,13 @@ Returns updated EXIT-ACTIVE state."
   "Parallel `/RE1/,/RE2/d` and `-n '/RE1/,/RE2/p'` over SAP[0..LEN)."
   (declare (type compiled-regexp re1 re2)
            (type sb-sys:system-area-pointer sap)
-           (type fixnum len out-fd threads)
-           (sb-ext:muffle-conditions sb-ext:compiler-note))
-  (when (<= len 0)
-    (return-from sed-regex-range-filter-sap nil))
-  (let* ((delim (re-line-delim re1))
-         (workers (max 1 threads))
-         (chunks (compute-line-chunks sap len workers delim :start 0))
-         (nchunks (length chunks))
-         (nregs (max (length (make-regexp-registers re1))
-                     (length (make-regexp-registers re2)))))
-    (declare (type (unsigned-byte 8) delim)
-             (type fixnum workers nchunks nregs)
-             (type simple-vector chunks))
-    (if (or (= nchunks 1) (<= workers 1))
-        (let ((slab (make-out-slab
-                     :init-cap (min +wave-slab-init-bytes+ (max 4096 len))
-                     :allow-pass t))
-              (regs (make-array nregs :element-type 'fixnum :initial-element -1))
-              (active nil)
-              (released-to 0))
-          (dotimes (i nchunks nil)
-            (let ((r (svref chunks i)))
-              (slab-reset slab)
-              (setf active (sed-regex-range-filter-chunk
-                            re1 re2 keep-active sap (car r) (cdr r) active slab regs))
-              (let ((werr (%flush-slab out-fd slab)))
-                (when werr (return-from sed-regex-range-filter-sap werr)))
-              (when release-mmap-p
-                (setf released-to (%release-mmap-prefix sap released-to (cdr r)))))))
-        (let* ((entries (%resolve-regex-range-entries re1 re2 sap chunks delim workers))
-               (entry-map (make-hash-table :test 'eql)))
-          (dotimes (i nchunks)
-            (setf (gethash (car (svref chunks i)) entry-map) (svref entries i)))
-          (%run-wave-chunks
-           sap 0 len delim workers out-fd
-           (lambda () (make-array nregs :element-type 'fixnum :initial-element -1))
-           (lambda (s cs ce slab regs)
-             (sed-regex-range-filter-chunk
-              re1 re2 keep-active s cs ce (gethash cs entry-map) slab regs))
-           :release-mmap-p release-mmap-p
-           :pre-chunks chunks)))))
+           (type fixnum len out-fd threads))
+  (%run-regex-range-sap
+   re1 re2 (re-line-delim re1) sap len out-fd threads release-mmap-p
+   (max (length (make-regexp-registers re1))
+        (length (make-regexp-registers re2)))
+   (lambda (s cs ce entry-active slab regs)
+     (sed-regex-range-filter-chunk re1 re2 keep-active s cs ce entry-active slab regs))))
 
 (defun sed-subst-sap-to-slab (spec sap len)
   "Run SUBST-SPEC on SAP[0..LEN) and return a single UB8-VECTOR of the output."

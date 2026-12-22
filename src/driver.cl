@@ -99,24 +99,6 @@ of mmap/munmap in -i mode.")
   #+x86-64 (the fixnum (sb-sys:sap-ref-64 status 16))
   #-x86-64 (sb-sys:sap-ref-32 status 20))
 
-(defun %read-exact-fd (fd buf size)
-  "Read exactly SIZE bytes from FD into UB8-VECTOR BUF, retrying EINTR.
-Returns T on full read, NIL on short read or error."
-  (declare (type fixnum fd size)
-           (type (simple-array (unsigned-byte 8) (*)) buf)
-           (optimize (speed 3) (safety 0)))
-  (sb-sys:with-pinned-objects (buf)
-    (loop with sap = (sb-sys:vector-sap buf)
-          with done of-type fixnum = 0
-          while (< done size)
-          do (let ((n (%read fd (sb-sys:sap+ sap done) (- size done))))
-               (declare (type fixnum n))
-               (cond ((> n 0) (incf done n))
-                     ((= n 0) (return-from %read-exact-fd nil))
-                     ((/= (errno) sb-posix:eintr)
-                      (return-from %read-exact-fd nil))))
-          finally (return t))))
-
 (declaim (inline %open-fast))
 (defun %open-fast (target flags eloop-only-p)
   "Open TARGET with FLAGS.  Return the descriptor and nil, or -1 and :FALLBACK
@@ -175,21 +157,23 @@ matches, and overwrite directly only on matching equal-length files."
   (declare (type fixnum fd size)
            (sb-ext:muffle-conditions sb-ext:compiler-note))
   (let ((buf (%small-buffer small-state size)))
-    (if (not (unwind-protect (%read-exact-fd fd buf size)
-               (%close fd)))
-        :fallback
-        (let ((regs (if small-state
-                        (cdr small-state)
-                        (make-regexp-registers (sspec-regexp spec)))))
-          (sb-sys:with-pinned-objects (buf)
-            (let ((sap (sb-sys:vector-sap buf)))
-              (cond ((not (sed-subst-check-chunk spec sap 0 size regs))
-                     :done)
-                    ((not patch-p)
-                     :fallback)
-                    (t
-                     (sed-patch-in-place-chunk spec sap 0 size)
-                     (%write-patched target sap size)))))))))
+    (multiple-value-bind (got rerr)
+        (unwind-protect (full-pread-ub8 fd 0 buf size)
+          (%close fd))
+      (if (or rerr (/= got size))
+          :fallback
+          (let ((regs (if small-state
+                          (cdr small-state)
+                          (make-regexp-registers (sspec-regexp spec)))))
+            (sb-sys:with-pinned-objects (buf)
+              (let ((sap (sb-sys:vector-sap buf)))
+                (cond ((not (sed-subst-check-chunk spec sap 0 size regs))
+                       :done)
+                      ((not patch-p)
+                       :fallback)
+                      (t
+                       (sed-patch-in-place-chunk spec sap 0 size)
+                       (%write-patched target sap size))))))))))
 
 (defun %regular-file-size (fd)
   "The size of the file open as FD, if it is a regular file with one link, and

@@ -188,7 +188,16 @@ nothing matched."
            (type fixnum pat-len)
            (type fixnum-vector regs)
            (sb-ext:muffle-conditions sb-ext:compiler-note))
-  (loop with re = (sspec-regexp spec)
+  (loop with regex-p = (sspec-regex-p spec)
+        with re = (sspec-regexp spec)
+        with literal = (sspec-literal spec)
+        with lit-len of-type fixnum = (length literal)
+        with rare-a of-type fixnum = (sspec-rare-a spec)
+        with rare-b of-type fixnum = (sspec-rare-b spec)
+        with case-fold = (sspec-case-fold spec)
+        with lit-limit of-type fixnum = (if (= lit-len 1)
+                                            pat-len
+                                            (- (+ pat-len 1) lit-len))
         with global-p = (sspec-global-p spec)
         with nth = (sspec-nth spec)
         with out = (%subst-slab work-slab pat-len)
@@ -197,8 +206,17 @@ nothing matched."
         with occ = 0
         with matched-p = nil
         with min-next-pos = -1
-        for hit = (and (<= pos pat-len)
-                       (search-sap re sap pos pat-len 0 pat-len pat-len regs))
+        for hit = (if regex-p
+                      (and (<= pos pat-len)
+                           (search-sap re sap pos pat-len 0 pat-len pat-len regs))
+                      (and (< pos lit-limit)
+                           (let ((h (%find-literal-sap sap pos lit-limit literal lit-len
+                                                       rare-a rare-b case-fold)))
+                             (declare (type fixnum h))
+                             (when (>= h 0)
+                               (setf (aref regs 0) h
+                                     (aref regs 1) (the fixnum (+ h lit-len)))
+                               h))))
         do (unless hit
              (loop-finish))
            (when (and first-regs (< (aref (the fixnum-vector first-regs) 0) 0))
@@ -244,9 +262,21 @@ nothing matched."
 (defun %y-in-place (lut buf len)
   "Replace each byte of BUF[0..LEN) by its entry in the table LUT."
   (declare (type ub8-vector lut buf)
-           (type fixnum len))
-  (dotimes (i len)
-    (setf (aref buf i) (aref lut (aref buf i)))))
+           (type fixnum len)
+           (optimize (speed 3) (safety 0)))
+  (let ((i 0))
+    (declare (type fixnum i))
+    #+#.(cl:if (cl:eq sb-c:*backend-byte-order* :little-endian) '(and) '(or))
+    (when (<= 8 len)
+      (sb-sys:with-pinned-objects (buf)
+        (let ((sap (sb-sys:vector-sap buf)))
+          (loop while (<= (+ i 8) len)
+                do (setf (sb-sys:sap-ref-64 sap i)
+                         (%swar-pack-u8-lut lut sap i))
+                   (incf i 8)))))
+    (loop while (< i len)
+          do (setf (aref buf i) (aref lut (aref buf i)))
+             (incf i))))
 
 (declaim (inline %append-code-point))
 (defun %append-code-point (slab code)
@@ -338,6 +368,26 @@ its length, which are new if the text had to grow or shrink."
     (slab-append-u8 slab bytes)
     (slab-append-byte slab delim)))
 
+(declaim (inline %swar-l-plain-p))
+(defun %swar-l-plain-p (w)
+  "True iff every byte in little-endian 64-bit word W is in 32..126 and /= 92 (`\\')."
+  (declare (type (unsigned-byte 64) w)
+           (optimize (speed 3) (safety 0)))
+  (let* ((bs-xor (logxor w #x5c5c5c5c5c5c5c5c))
+         (has-bs (logand (logand #xffffffffffffffff (- bs-xor #x0101010101010101))
+                         (lognot bs-xor)
+                         #x8080808080808080)))
+    (declare (type (unsigned-byte 64) bs-xor has-bs))
+    (and (zerop (logand w #x8080808080808080))
+         (zerop (logand (logand #xffffffffffffffff (+ w #x0101010101010101))
+                        #x8080808080808080))
+         (= (logand (logand #xffffffffffffffff
+                            (+ (logand w #x6060606060606060)
+                               #x6060606060606060))
+                    #x8080808080808080)
+            #x8080808080808080)
+         (zerop has-bs))))
+
 (defun %emit-l-escaped (slab buf len width delim)
   "Write pattern space BUF[0..LEN) in GNU sed `l' unambiguous form wrapped at WIDTH."
   (declare (type out-slab slab) (type ub8-vector buf) (type fixnum len width)
@@ -361,21 +411,45 @@ its length, which are new if the text had to grow or shrink."
                (dotimes (k slen)
                  (slab-append-byte slab (char-code (char s k))))
                (incf col slen))))
-      (dotimes (i len)
-        (let ((b (aref buf i)))
-          (case b
-            (92 (emit-tok-str "\\\\"))
-            (7  (emit-tok-str "\\a"))
-            (8  (emit-tok-str "\\b"))
-            (12 (emit-tok-str "\\f"))
-            (10 (emit-tok-str "\\n"))
-            (13 (emit-tok-str "\\r"))
-            (9  (emit-tok-str "\\t"))
-            (11 (emit-tok-str "\\v"))
-            (t
-             (if (<= 32 b 126)
-                 (emit-tok-byte b)
-                 (emit-tok-str (format nil "\\~3,'0o" b)))))))
+      (flet ((emit-one-byte (b)
+               (case b
+                 (92 (emit-tok-str "\\\\"))
+                 (7  (emit-tok-str "\\a"))
+                 (8  (emit-tok-str "\\b"))
+                 (12 (emit-tok-str "\\f"))
+                 (10 (emit-tok-str "\\n"))
+                 (13 (emit-tok-str "\\r"))
+                 (9  (emit-tok-str "\\t"))
+                 (11 (emit-tok-str "\\v"))
+                 (t
+                  (if (<= 32 b 126)
+                      (emit-tok-byte b)
+                      (emit-tok-str (format nil "\\~3,'0o" b)))))))
+        (let ((i 0))
+          (declare (type fixnum i))
+          (loop while (< i len)
+                do (cond
+                     ((and (<= (+ i 8) len)
+                           (or (zerop width) (<= (+ col 8) (1- width))))
+                      (slab-ensure slab 8)
+                      (let ((dst (slab-buf slab))
+                            (dpos (slab-len slab)))
+                        (declare (type ub8-vector dst) (type fixnum dpos))
+                        (sb-sys:with-pinned-objects (buf dst)
+                          (let ((w (sb-sys:sap-ref-64 (sb-sys:vector-sap buf) i)))
+                            (declare (type (unsigned-byte 64) w))
+                            (cond
+                              ((%swar-l-plain-p w)
+                               (setf (sb-sys:sap-ref-64 (sb-sys:vector-sap dst) dpos) w
+                                     (slab-len slab) (+ dpos 8))
+                               (incf i 8)
+                               (incf col 8))
+                              (t
+                               (emit-one-byte (aref buf i))
+                               (incf i)))))))
+                     (t
+                      (emit-one-byte (aref buf i))
+                      (incf i))))))
       (emit-tok-byte (char-code #\$))
       (slab-append-byte slab delim))))
 
@@ -552,7 +626,7 @@ IN-RANGE-VEC, END-LINE-VEC, WFILES and RFILES."
                      (sap (vm-sap ,vm))
                      (len (vm-len ,vm))
                      (out-slab (the out-slab (vm-out-slab ,vm)))
-                     (subst-slab (the out-slab (vm-subst-slab ,vm)))
+                     (subst-slab (vm-subst-slab ,vm))
                      (out-fd (vm-out-fd ,vm))
                      (release-mmap-p (vm-release-mmap-p ,vm))
                      (last-file-p (vm-last-file-p ,vm))
@@ -1004,16 +1078,20 @@ nothing."
     ;; A pattern space that is still in the input is matched there.
     (unless pat-virtual-p
       (%normalize-pat vm))
-    (let ((spec (sed-cmd-arg cmd)))
+    (let ((spec (sed-cmd-arg cmd))
+          (ssl (or subst-slab
+                   (setf subst-slab
+                         (make-out-slab
+                          :buf (make-array 65536 :element-type '(unsigned-byte 8)))))))
       (when dbg
         (setf (aref dbg-regs 0) -1))
       (multiple-value-bind (nb nlen matched)
           (if pat-virtual-p
               (%apply-subst spec (sb-sys:sap+ sap pat-vstart) pat-end
-                            regs utf8 subst-slab dbg-regs)
+                            regs utf8 ssl (when dbg dbg-regs))
               (sb-sys:with-pinned-objects (pat-buf)
                 (%apply-subst spec (sb-sys:vector-sap pat-buf) pat-end
-                              regs utf8 subst-slab dbg-regs)))
+                              regs utf8 ssl (when dbg dbg-regs))))
         (when (and dbg (not matched) (sspec-regexp spec)
                    (>= (aref dbg-regs 0) 0))
           (debug-registers
@@ -1029,9 +1107,9 @@ nothing."
                  0)
              pat-buf))
           (setf subst-since-branch t)
-          ;; NB is the buffer of SUBST-SLAB: it becomes the pattern space,
+          ;; NB is the buffer of SSL: it becomes the pattern space,
           ;; and the old pattern buffer becomes the slab's.
-          (setf (slab-buf subst-slab) pat-buf
+          (setf (slab-buf ssl) pat-buf
                 pat-buf nb
                 pat-start 0
                 pat-end nlen
@@ -1242,29 +1320,33 @@ nothing."
            (type sed-program program)
            (type fixnum len))
   (let* ((cmds (sed-program-commands program))
-         (ncmds (length cmds)))
+         (ncmds (length cmds))
+         (reg-len (* 2 (1+ +re-max-regnum+)))
+         (dbg-p (sed-program-debug program)))
     (setf (vm-cmds vm) cmds
           (vm-ncmds vm) ncmds
           (vm-delim vm) (sed-program-line-delim program)
           (vm-quiet vm) (sed-program-quiet-p program)
           (vm-utf8 vm) (sed-program-utf8 program)
           (vm-posix vm) (sed-program-posix program)
-          (vm-regs vm) (make-array (* 2 (1+ +re-max-regnum+))
-                                   :element-type 'fixnum :initial-element -1)
+          (vm-regs vm) (if (= (length (vm-regs vm)) reg-len)
+                           (vm-regs vm)
+                           (make-array reg-len :element-type 'fixnum
+                                               :initial-element -1))
           (vm-sap vm) sap
           (vm-len vm) len
           (vm-out-slab vm) out-slab
-          (vm-subst-slab vm)
-          (make-out-slab :buf (make-array 65536 :element-type '(unsigned-byte 8)))
           (vm-out-fd vm) out-fd
           (vm-release-mmap-p vm) release-mmap-p
           (vm-last-file-p vm) last-file-p
           (vm-persistent-p vm) persistent-p
           (vm-filename vm) filename
-          (vm-dbg vm) (when (sed-program-debug program)
+          (vm-dbg vm) (when dbg-p
                         (make-debug-state-for program))
-          (vm-dbg-regs vm) (make-array (* 2 (1+ +re-max-regnum+))
-                                       :element-type 'fixnum :initial-element -1)
+          (vm-dbg-regs vm) (if (and dbg-p (/= (length (vm-dbg-regs vm)) reg-len))
+                               (make-array reg-len :element-type 'fixnum
+                                                   :initial-element -1)
+                               (vm-dbg-regs vm))
           (vm-pat-start vm) 0
           (vm-pat-end vm) 0
           (vm-pat-has-delim vm) t

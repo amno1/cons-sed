@@ -29,7 +29,8 @@
 (declaim (inline debug-bytes-string))
 (defun debug-bytes-string (bytes)
   "BYTES, a UB8-VECTOR, as a string."
-  (sb-ext:octets-to-string bytes :external-format :utf-8))
+  (sb-ext:octets-to-string bytes
+                           :external-format '(:utf-8 :replacement #\?)))
 
 (defun debug-regex-text (pattern)
   "PATTERN as GNU sed shows a regexp: backslashes doubled, slash escaped."
@@ -205,28 +206,79 @@ end, and the names of the labels that stand, before each command."
   "Append STRING to SLAB as UTF-8."
   (slab-append-u8 slab (sb-ext:string-to-octets string :external-format :utf-8)))
 
+(declaim (inline %swar-printable-no-bs-p))
+(defun %swar-printable-no-bs-p (w)
+  "True iff every byte in little-endian 64-bit word W is in 32..126 and /= 92 (`\\')."
+  (declare (type (unsigned-byte 64) w)
+           (optimize (speed 3) (safety 0)))
+  (let* ((bs-xor (logxor w #x5c5c5c5c5c5c5c5c))
+         (has-bs (logand (logand #xffffffffffffffff (- bs-xor #x0101010101010101))
+                         (lognot bs-xor)
+                         #x8080808080808080)))
+    (declare (type (unsigned-byte 64) bs-xor has-bs))
+    (and (zerop (logand w #x8080808080808080))
+         (zerop (logand (logand #xffffffffffffffff (+ w #x0101010101010101))
+                        #x8080808080808080))
+         (= (logand (logand #xffffffffffffffff
+                            (+ (logand w #x6060606060606060)
+                               #x6060606060606060))
+                    #x8080808080808080)
+            #x8080808080808080)
+         (zerop has-bs))))
+
 (defun debug-escaped (buf start end)
   "The bytes BUF[START,END) the way --debug shows a buffer."
+  (declare (type ub8-vector buf)
+           (type fixnum start end)
+           (sb-ext:muffle-conditions sb-ext:compiler-note))
   (let ((out (make-array (- end start) :element-type '(unsigned-byte 8)
                                        :adjustable t :fill-pointer 0)))
     (flet ((put (string)
              (loop for ch across string
                    do (vector-push-extend (char-code ch) out))))
-      (loop for i from start below end
-            for b = (aref buf i)
-            do (case b
-                 (10 (put "\\n"))
-                 (92 (put "\\\\"))
-                 (9  (put "\\t"))
-                 (12 (put "\\f"))
-                 (11 (put "\\v"))
-                 (7  (put "\\a"))
-                 (13 (put "\\r"))
-                 (8  (put "\\b"))
-                 (t  (if (< b 32)
-                        (put (format nil "\\o~3,'0o" b))
-                        (vector-push-extend b out))))))
-    (sb-ext:octets-to-string (coerce out 'ub8-vector) :external-format :utf-8)))
+      (sb-sys:with-pinned-objects (buf)
+        (let ((sap (sb-sys:vector-sap buf))
+              (i start))
+          (declare (type fixnum i))
+          (loop while (< i end)
+                do (cond
+                     ((and (<= (+ i 8) end)
+                           (%swar-printable-no-bs-p (sb-sys:sap-ref-64 sap i)))
+                      (dotimes (k 8)
+                        (vector-push-extend (sb-sys:sap-ref-8 sap (+ i k)) out))
+                      (incf i 8))
+                     (t
+                      (let ((b (sb-sys:sap-ref-8 sap i)))
+                        (declare (type (unsigned-byte 8) b))
+                        (case b
+                          (10 (put "\\n") (incf i))
+                          (92 (put "\\\\") (incf i))
+                          (9  (put "\\t") (incf i))
+                          (12 (put "\\f") (incf i))
+                          (11 (put "\\v") (incf i))
+                          (7  (put "\\a") (incf i))
+                          (13 (put "\\r") (incf i))
+                          (8  (put "\\b") (incf i))
+                          (t
+                           (cond
+                             ((<= 32 b 126)
+                              (vector-push-extend b out)
+                              (incf i))
+                             ((< b 128)
+                              (put (format nil "\\o~3,'0o" b))
+                              (incf i))
+                             (t
+                              (multiple-value-bind (cp next-i)
+                                  (utf8-decode-sap sap i end)
+                                (declare (type fixnum cp next-i))
+                                (if (and (>= cp 0) (> next-i (1+ i)))
+                                    (loop for k of-type fixnum from i below next-i
+                                          do (vector-push-extend
+                                              (sb-sys:sap-ref-8 sap k) out))
+                                    (put (format nil "\\o~3,'0o" b)))
+                                (setf i (if (> next-i i) next-i (1+ i)))))))))))))))
+    (sb-ext:octets-to-string (coerce out 'ub8-vector)
+                             :external-format '(:utf-8 :replacement #\?))))
 
 (declaim (inline debug-buffer))
 (defun debug-buffer (slab label buf start end)
@@ -275,7 +327,7 @@ without reaching its closing brace leaves later lines indented."
         (debug-emit slab (format nil "  regex[~d] = ~d-~d '~a'~%" i s e
                                  (sb-ext:octets-to-string
                                   buf :start s :end e
-                                      :external-format :utf-8)))))))
+                                      :external-format '(:utf-8 :replacement #\?))))))))
 
 (defun debug-after (slab op pat-buf pat-start pat-end hold-buf hold-len)
   "Print what the command OP changed."
