@@ -1,0 +1,35 @@
+sed vs sbase sed CLI, 3 sets x 3 runs: median of per-set best (MB/s = 10^6 bytes/s)
+gnu:     /usr/bin/sed (/usr/bin/sed (GNU sed) 4.10)
+sbase:   /home/arthur/repos/sed/sbase/sed (sbase b30fb56, CFLAGS=-O3)
+lsed-1t: /home/arthur/repos/cl/cons-sed/bin/lsed (SED_THREADS=1)
+lsed:    /home/arthur/repos/cl/cons-sed/bin/lsed
+locale:  LC_ALL=C
+
+case                                gnu    sbase  lsed-1t     lsed  1t/sbase   lsed/sb  lsed/gnu
+s/a/X/g          128M sparse      280.5    203.6  12490.3  16291.0    61.36x    80.03x    58.09x
+s/foobar/QUX/g   128M sparse      728.2    522.1   8988.0  14417.4    17.21x    27.61x    19.80x
+s/foobar/QUX/g   128M dense       581.6    465.8   7622.1  13661.3    16.36x    29.33x    23.49x
+-E s/alt/HIT/g   128M sparse      527.0    372.0   7225.1  12378.4    19.42x    33.28x    23.49x
+-E s/[a-z]+/Z/g  128M dense       278.0    275.5   9490.3  14738.5    34.44x    53.49x    53.02x
+-E s/\s+/ /g     128M dense      1326.9   1032.7  11457.9  15565.6    11.09x    15.07x    11.73x
+-E s/\w+/W/g     128M dense       280.4    274.6  10213.2  16084.5    37.20x    58.58x    57.37x
+-E s/foobar$/E   128M sparse      722.6    517.0  10539.1  15170.3    20.39x    29.34x    20.99x
+-E s/.*/\U&/    128M dense         60.4    216.4  12184.7  13915.4    56.32x    64.32x   230.50x
+-n /foobar/p     128M sparse      830.5    613.1  10450.7  16327.2    17.05x    26.63x    19.66x
+y/a-z/A-Z/       128M dense      1372.6     26.9  10932.7  16437.8   406.96x   611.89x    11.98x
+-n 1,1000p       128M sparse     3448.3   4535.6  24947.1  28278.2     5.50x     6.23x     8.20x
+
+geomean (all 12)                                                      27.76x    40.51x    27.78x
+
+1t/sbase = lsed-1t / sbase; lsed/sb = lsed / sbase; lsed/gnu = lsed / gnu.
+
+Parity notes (128M md5sum):
+  NOTE parity -E s/.*/\U&/    128M dense: gnu=421f9273 sbase=c646168c(rc=0) lsed=421f9273
+
+----------------------------------------------------------------------------------------------------
+BENCHMARK LIMITS (read before citing any ratio):
+  * CPU: AMD Ryzen AI 9 365 w/ Radeon 880M (governor: powersave, pin: none)
+  * Measurement: full cold CLI subprocess wall time (includes SBCL image startup
+    vs <1 ms for sbase sed / ~0.4 ms for GNU sed, which compresses lsed ratios).
+  * Cache: warm OS page cache, output redirected to /dev/null; full 128M md5sum parity verified.
+----------------------------------------------------------------------------------------------------
