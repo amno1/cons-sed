@@ -1,0 +1,89 @@
+sed locale comparison (C vs C.utf8 vs en_US.utf8), 3 sets x 3 runs: median of per-set best (MB/s = 10^6 bytes/s)
+gnu:     /usr/bin/sed (/usr/bin/sed (GNU sed) 4.10)
+lsed-1t: /home/arthur/repos/cl/cons-sed/bin/lsed (SED_THREADS=1)
+lsed:    /home/arthur/repos/cl/cons-sed/bin/lsed
+corpora: 128M ascii (lines-128m-dense.txt), 64M utf8 (mixed ASCII + accented Latin + Greek + CJK + NBSP)
+
+=== LC_ALL=C ===
+case                               gnu  lsed-1t     lsed   1t/gnu  lsed/gnu
+-E s/[a-z]+/Z/g   128M ascii     277.8   9959.6  16651.1   35.85x    59.94x
+-E s/\w+/W/g      128M ascii     280.9   8882.8  15726.1   31.62x    55.98x
+-E s/\s+/ /g      128M ascii    1302.7  12369.5  14337.9    9.50x    11.01x
+-E s/.*/\U&/     128M ascii       60.5  10815.1  15982.4  178.76x   264.17x
+y/a-z/A-Z/        128M ascii    1356.9  10390.3  14490.1    7.66x    10.68x
+s/foobar/QUX/g    128M ascii     580.4   7189.5  12658.0   12.39x    21.81x
+-E s/[a-z]+/Z/g   64M utf8        98.8   1224.5   4438.5   12.39x    44.92x
+-E s/\w+/W/g      64M utf8        97.9   1253.2   4413.2   12.80x    45.08x
+-E s/\s+/ /g      64M utf8       113.2    886.6   3082.2    7.83x    27.23x
+-E s/.*/\U&/     64M utf8         43.5   5782.4   8376.2  132.93x   192.56x
+y/a-z/A-Z/        64M utf8       982.1   6194.6   8631.8    6.31x     8.79x
+s/foobar/QUX/g    64M utf8       663.8   4503.1   7384.8    6.78x    11.13x
+geomean (ascii 6)                                          23.82x    36.26x
+geomean (utf8 6)                                           13.85x    31.82x
+geomean (all 12)                                           18.16x    33.97x
+
+=== LC_ALL=C.utf8 ===
+case                               gnu  lsed-1t     lsed   1t/gnu  lsed/gnu
+-E s/[a-z]+/Z/g   128M ascii      44.9  10567.8  16138.0  235.36x   359.42x
+-E s/\w+/W/g      128M ascii      43.7   8159.4  15492.1  186.71x   354.51x
+-E s/\s+/ /g      128M ascii     910.4  10584.1  14634.0   11.63x    16.07x
+-E s/.*/\U&/     128M ascii       35.0  11239.1  13596.6  321.12x   388.47x
+y/a-z/A-Z/        128M ascii      25.5  11093.1  15022.1  435.02x   589.10x
+s/foobar/QUX/g    128M ascii     579.9   7467.1  13042.5   12.88x    22.49x
+-E s/[a-z]+/Z/g   64M utf8        30.7   1247.6   4258.0   40.64x   138.70x
+-E s/\w+/W/g      64M utf8        27.3    641.4   2354.0   23.49x    86.23x
+-E s/\s+/ /g      64M utf8        37.9    469.3   1884.6   12.38x    49.73x
+-E s/.*/\U&/     64M utf8         33.3    613.1   1622.8   18.41x    48.73x
+y/a-z/A-Z/        64M utf8        28.8   5739.1   8458.4  199.27x   293.69x
+s/foobar/QUX/g    64M utf8       642.9   3937.0   7704.6    6.12x    11.98x
+geomean (ascii 6)                                          98.60x   148.08x
+geomean (utf8 6)                                           25.35x    68.35x
+geomean (all 12)                                           50.00x   100.61x
+
+=== LC_ALL=en_US.utf8 ===
+case                               gnu  lsed-1t     lsed   1t/gnu  lsed/gnu
+-E s/[a-z]+/Z/g   128M ascii      41.6  10788.5  16635.0  259.34x   399.88x
+-E s/\w+/W/g      128M ascii      41.9   8561.3  15076.3  204.33x   359.82x
+-E s/\s+/ /g      128M ascii     930.5  10823.9  15570.8   11.63x    16.73x
+-E s/.*/\U&/     128M ascii       35.5  11329.0  13126.3  319.13x   369.76x
+y/a-z/A-Z/        128M ascii      25.5  12258.8  15071.4  480.74x   591.04x
+s/foobar/QUX/g    128M ascii     586.2   7648.4  13927.7   13.05x    23.76x
+-E s/[a-z]+/Z/g   64M utf8        29.1   1267.9   4285.1   43.57x   147.25x
+-E s/\w+/W/g      64M utf8        25.4    638.3   2609.7   25.13x   102.74x
+-E s/\s+/ /g      64M utf8        35.3    468.9   2146.8   13.28x    60.82x
+-E s/.*/\U&/     64M utf8         33.2    614.8   1721.6   18.52x    51.86x
+y/a-z/A-Z/        64M utf8        28.5   6247.5   8476.4  219.21x   297.42x
+s/foobar/QUX/g    64M utf8       672.4   4160.1   7153.5    6.19x    10.64x
+geomean (ascii 6)                                         103.56x   152.34x
+geomean (utf8 6)                                           26.74x    72.97x
+geomean (all 12)                                           52.62x   105.44x
+
+=== UTF-8 slowdown vs LC_ALL=C (C.utf8 / C, >1 means C is faster) ===
+case                               gnu  lsed-1t     lsed
+-E s/[a-z]+/Z/g   128M ascii     6.19x    0.94x    1.03x
+-E s/\w+/W/g      128M ascii     6.43x    1.09x    1.02x
+-E s/\s+/ /g      128M ascii     1.43x    1.17x    0.98x
+-E s/.*/\U&/     128M ascii      1.73x    0.96x    1.18x
+y/a-z/A-Z/        128M ascii    53.21x    0.94x    0.96x
+s/foobar/QUX/g    128M ascii     1.00x    0.96x    0.97x
+-E s/[a-z]+/Z/g   64M utf8       3.22x    0.98x    1.04x
+-E s/\w+/W/g      64M utf8       3.59x    1.95x    1.87x
+-E s/\s+/ /g      64M utf8       2.99x    1.89x    1.64x
+-E s/.*/\U&/     64M utf8        1.31x    9.43x    5.16x
+y/a-z/A-Z/        64M utf8      34.10x    1.08x    1.02x
+s/foobar/QUX/g    64M utf8       1.03x    1.14x    0.96x
+
+Parity notes (md5sum differences):
+  DIFF [C         ] -E s/.*/\U&/     64M utf8: gnu=c260621c lsed=8135b7de
+  DIFF [en_US.utf8] -E s/[a-z]+/Z/g   64M utf8: gnu=99404f2a lsed=e9132e4d
+
+----------------------------------------------------------------------------------------------------
+BENCHMARK LIMITS (read before citing any ratio):
+  * CPU: AMD Ryzen AI 9 365 w/ Radeon 880M (governor: powersave, pin: none)
+  * Measurement: full cold CLI subprocess wall time (includes SBCL image startup
+    vs ~0.4 ms for GNU sed, which compresses lsed ratios, especially on 64M utf8).
+  * Cache: warm OS page cache, output redirected to /dev/null; md5sum parity checked.
+  * Note: in en_US.utf8, GNU sed uses locale collation for [a-z] (matching é/ï/ß),
+    whereas lsed uses code-point order (matching C.utf8). In C, GNU sed toupper()s
+    raw bytes >= 0x80 while lsed leaves them unchanged (POSIX C).
+----------------------------------------------------------------------------------------------------
