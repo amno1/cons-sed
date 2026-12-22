@@ -27,7 +27,7 @@
 (declaim (optimize (speed 3) (safety 1)))
 
 (defconstant +o-cloexec+ #+linux #x80000 #-linux 0)
-(defparameter *sed-compat-version* '(4 9))
+(defparameter *sed-compat-version* '(4 10))
 
 (defun %parse-version-tuple (str)
   "Parse dotted version string STR (e.g. \"4.8.1\") into a list of integers."
