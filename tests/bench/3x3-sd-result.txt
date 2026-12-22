@@ -1,0 +1,31 @@
+sed vs sd CLI, 3 sets x 3 runs: median of per-set best (MB/s = 10^6 bytes/s)
+gnu:     /usr/bin/sed (/usr/bin/sed (GNU sed) 4.10) < file
+sd:      /home/arthur/repos/sd/target/release/sd (sd 1.0.0) < file
+lsed-p:  /home/arthur/repos/cl/cons-sed/bin/lsed (SED_THREADS=1) < file
+lsed-f:  /home/arthur/repos/cl/cons-sed/bin/lsed file (mmap + parallel)
+locale:  LC_ALL=C
+
+case                                gnu       sd   lsed-p   lsed-f  pipe/sd  file/sd pipe/gnu file/gnu
+s/a/X/g          128M sparse      284.8    276.5  11760.9  15049.7   42.53x   54.42x   41.30x   52.85x
+s/foobar/QUX/g   128M sparse      709.8    576.3   6990.7  13558.0   12.13x   23.53x    9.85x   19.10x
+s/foobar/QUX/g   128M dense       580.6    526.1   6929.3  13148.5   13.17x   24.99x   11.93x   22.64x
+-E s/alt/HIT/g   128M sparse      527.7    543.9   6975.5  12265.3   12.83x   22.55x   13.22x   23.24x
+-E s/[a-z]+/Z/g  128M dense       278.1    162.5   9985.5  14077.4   61.46x   86.64x   35.91x   50.62x
+-E s/\s+/ /g     128M dense      1307.1    317.2   9848.3  13644.0   31.05x   43.02x    7.53x   10.44x
+-E s/\w+/W/g     128M dense       277.2    161.2   9896.8  14858.8   61.41x   92.19x   35.70x   53.60x
+-E s/foobar$/E   128M sparse      708.1    542.9  10098.4  15001.2   18.60x   27.63x   14.26x   21.19x
+
+geomean (all 8)                                                      25.69x   40.22x   17.51x   27.41x
+
+pipe/sd  = lsed-p / sd;  file/sd  = lsed-f / sd;
+pipe/gnu = lsed-p / gnu; file/gnu = lsed-f / gnu.
+
+----------------------------------------------------------------------------------------------------
+BENCHMARK LIMITS (read before citing any ratio):
+  * CPU: AMD Ryzen AI 9 365 w/ Radeon 880M (governor: powersave, pin: none)
+  * Measurement: full cold CLI subprocess wall time (includes SBCL image startup
+    vs ~1-2 ms for sd / ~0.4 ms for GNU sed, which compresses lsed ratios).
+  * Cache: warm OS page cache, output redirected to /dev/null; full 128M md5sum parity verified.
+  * sd uses -F for literal cases and -f m for foobar$.
+  * s/.*/\U&/, /foobar/d, y/a-z/A-Z/, and -n 1,1000p are omitted (no equivalent in sd).
+----------------------------------------------------------------------------------------------------
