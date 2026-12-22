@@ -232,6 +232,47 @@ and has no buffered bytes; otherwise append into SLAB-BUF."
              (aref buf (+ len 3)) (logior #x80 (logand code #x3f))
              (slab-len slab)      (+ len 4))))))
 
+(defmacro %define-find-nonascii-tiers ()
+  `(progn
+     ,@(loop for tier in (compiled-tiers)
+             for width = (the fixnum (tier-width tier))
+             for shift = (the (integer 0 3) (tier-lane-shift tier))
+             for wbits = (if (eq tier :scalar) 8 64)
+             for fn = (%tier-fn-name '%find-nonascii-sap tier)
+             collect
+             `(defun ,fn (sap start end)
+                (declare (type sb-sys:system-area-pointer sap)
+                         (type fixnum start end)
+                         (optimize (speed 3) (safety 0)))
+                (let ((i start))
+                  (declare (type fixnum i))
+                  ,@(when (plusp width)
+                      `((loop while (<= (+ i ,width) end)
+                              do (let ((m (the (unsigned-byte ,wbits)
+                                               (%nonascii-mask-8/tier
+                                                ,tier (%load-8/tier ,tier sap i)))))
+                                   (declare (type (unsigned-byte ,wbits) m))
+                                   (when (plusp m)
+                                     (return-from ,fn
+                                       (+ i (ash (the (mod 64) (ftzcnt m)) ,(- shift))))))
+                                 (incf i ,width))))
+                  (loop while (< i end)
+                        when (>= (sb-sys:sap-ref-8 sap i) 128)
+                          do (return-from ,fn i)
+                        do (incf i))
+                  end)))
+     (defun %find-nonascii-sap (sap start end)
+       "Return the index of the first byte >= 128 in SAP[START..END), or END."
+       (declare (type sb-sys:system-area-pointer sap)
+                (type fixnum start end)
+                (optimize (speed 3) (safety 0))
+                (sb-ext:muffle-conditions sb-ext:compiler-note))
+       (ecase (simd-tier)
+         ,@(loop for tier in (compiled-tiers)
+                 collect `(,tier (,(%tier-fn-name '%find-nonascii-sap tier) sap start end)))))))
+
+(%define-find-nonascii-tiers)
+
 (defun %append-cased-sap (slab sap start end case-mode next-case utf8)
   "Append SAP[START..END) to SLAB applying CASE-MODE and NEXT-CASE.
 Returns updated NEXT-CASE."
@@ -328,6 +369,28 @@ Returns updated NEXT-CASE."
             ;; Ensure once for 1:1 length; only re-ensure if a rare Unicode
             ;; case mapping expands byte width (e.g., 2B -> 3B).
             (slab-ensure slab (- end pos))
+            (when (and (tier-shuffle-p tier) (>= (- end pos) 64))
+              (let ((delta (if (eq case-mode :upper) 224 32)))
+                (declare (type (unsigned-byte 8) delta))
+                (loop while (>= (- end pos) 64)
+                      do (let* ((ascii-end (%find-nonascii-sap sap pos end))
+                                (span (- ascii-end pos)))
+                           (declare (type fixnum ascii-end span))
+                           (when (< span 64)
+                             (return))
+                           (let ((old-len (slab-len slab)))
+                             (declare (type fixnum old-len))
+                             (slab-ensure slab span)
+                             (let ((buf (slab-buf slab)))
+                               (declare (type ub8-vector buf))
+                               (sb-sys:with-pinned-objects (buf)
+                                 (simd-translit-range-sap
+                                  sap (sb-sys:sap+ (sb-sys:vector-sap buf) old-len)
+                                  pos ascii-end lo 25 delta)))
+                             (setf (slab-len slab) (+ old-len span)
+                                   pos ascii-end))
+                           (when (< pos end)
+                             (append-one case-mode))))))
             (loop while (< pos end)
                   do (let ((buf (slab-buf slab))
                            (out-pos (slab-len slab)))
@@ -2190,47 +2253,6 @@ the byte TO for every byte FROM, and for the other case of FROM if CASE-FOLD."
                                (sb-sys:vector-sap (slab-buf slab)) old-len
                                from to case-fold))
         (incf (slab-len slab) len)))))
-
-(defmacro %define-find-nonascii-tiers ()
-  `(progn
-     ,@(loop for tier in (compiled-tiers)
-             for width = (the fixnum (tier-width tier))
-             for shift = (the (integer 0 3) (tier-lane-shift tier))
-             for wbits = (if (eq tier :scalar) 8 64)
-             for fn = (%tier-fn-name '%find-nonascii-sap tier)
-             collect
-             `(defun ,fn (sap start end)
-                (declare (type sb-sys:system-area-pointer sap)
-                         (type fixnum start end)
-                         (optimize (speed 3) (safety 0)))
-                (let ((i start))
-                  (declare (type fixnum i))
-                  ,@(when (plusp width)
-                      `((loop while (<= (+ i ,width) end)
-                              do (let ((m (the (unsigned-byte ,wbits)
-                                               (%nonascii-mask-8/tier
-                                                ,tier (%load-8/tier ,tier sap i)))))
-                                   (declare (type (unsigned-byte ,wbits) m))
-                                   (when (plusp m)
-                                     (return-from ,fn
-                                       (+ i (ash (the (mod 64) (ftzcnt m)) ,(- shift))))))
-                                 (incf i ,width))))
-                  (loop while (< i end)
-                        when (>= (sb-sys:sap-ref-8 sap i) 128)
-                          do (return-from ,fn i)
-                        do (incf i))
-                  end)))
-     (defun %find-nonascii-sap (sap start end)
-       "Return the index of the first byte >= 128 in SAP[START..END), or END."
-       (declare (type sb-sys:system-area-pointer sap)
-                (type fixnum start end)
-                (optimize (speed 3) (safety 0))
-                (sb-ext:muffle-conditions sb-ext:compiler-note))
-       (ecase (simd-tier)
-         ,@(loop for tier in (compiled-tiers)
-                 collect `(,tier (,(%tier-fn-name '%find-nonascii-sap tier) sap start end)))))))
-
-(%define-find-nonascii-tiers)
 
 (defun %whole-line-case-utf8-chunk (in-sap chunk-start chunk-end slab wcase delim)
   "Apply whole-line case conversion WCASE (:UPPER or :LOWER) over
