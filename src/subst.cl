@@ -514,10 +514,31 @@ Returns updated NEXT-CASE."
                 (:case-next-lower (setf next-case :lower))
                 (:case-end        (setf case-mode :none  next-case :none)))))))
 
+(defun %control-arg-escape (text pos len)
+  "Decode the \\cX in TEXT of length LEN, where POS is the index of the c.
+Return the byte and the index after the escape."
+  (declare (type string text)
+           (type fixnum pos)
+           (type fixnum len))
+  (flet ((control (ch)
+           (logxor (char-code (char-upcase ch)) 64)))
+    (cond
+      ;; With nothing to take, GNU sed leaves a backslash.
+      ((>= (1+ pos) len)
+       (values (char-code #\\) (1+ pos)))
+      ((char/= (char text (1+ pos)) #\\)
+       (values (control (char text (1+ pos))) (+ pos 2)))
+      ;; A control-backslash is written with two backslashes.
+      ((and (< (+ pos 2) len) (char= (char text (+ pos 2)) #\\))
+       (values (control #\\) (+ pos 3)))
+      (t
+       (error 'sed-script-error
+              :message "recursive escaping after \\c not allowed")))))
+
 (defun numeric-escape (text pos)
   "Decode the sed escape \\xHH, \\oNNN, \\dNNN or \\cX in TEXT, where POS is
 the index of its letter.  Return the byte and the index after the escape, or
-NIL when TEXT has no such escape at POS."
+NIL when the letter at POS starts none of them."
   ;; Script text may be any string; this runs once per escape.
   (declare (type string text)
            (type fixnum pos)
@@ -529,21 +550,36 @@ NIL when TEXT has no such escape at POS."
                    repeat max
                    while (and (< i len) (digit-char-p (char text i) radix))
                    finally (return
-                             (when (> i (1+ pos))
-                               (values (parse-integer text :start (1+ pos)
-                                                           :end i :radix radix)
-                                       i))))))
+                             ;; Without digits it is just the letter.
+                             (if (= i (1+ pos))
+                                 (values (char-code kind) i)
+                                 (values (logand (parse-integer
+                                                  text :start (1+ pos)
+                                                       :end i :radix radix)
+                                                 255)
+                                         i))))))
       (case kind
-        (#\x (multiple-value-bind (n end) (digits 16 2)
-               (when n (values (logand n 255) end))))
-        (#\o (multiple-value-bind (n end) (digits 8 3)
-               (when n (values (logand n 255) end))))
-        (#\d (multiple-value-bind (n end) (digits 10 3)
-               (when n (values (logand n 255) end))))
-        (#\c (when (< (1+ pos) len)
-               (values (logxor (char-code (char-upcase (char text (1+ pos))))
-                               64)
-                       (+ pos 2))))))))
+        (#\x (digits 16 2))
+        (#\o (digits 8 3))
+        (#\d (digits 10 3))
+        (#\c (%control-arg-escape text pos len))))))
+
+(defun char-escape (text pos)
+  "Decode the control or numeric escape in TEXT, where POS is the index of its
+letter.  Return the character code and the index after the escape, or NIL when
+TEXT has no such escape at POS."
+  (declare (type string text)
+           (type fixnum pos))
+  (let ((code (case (char text pos)
+                (#\a 7)
+                (#\f 12)
+                (#\n 10)
+                (#\r 13)
+                (#\t 9)
+                (#\v 11))))
+    (if code
+        (values code (1+ pos))
+        (numeric-escape text pos))))
 
 (defstruct (template-parse (:conc-name tp-) (:copier nil))
   "What has been read of a replacement template: the TEMPLATE and the options
@@ -596,12 +632,12 @@ that was read."
   (setf (tp-has-case-ops tp) t)
   (incf (tp-i tp)))
 
-(defun %tp-numeric (tp)
-  "Add the byte of the numeric escape at the index of TP, if there is one.
-Return true if there was."
+(defun %tp-char-escape (tp)
+  "Add the byte of the control or numeric escape at the index of TP, if there
+is one.  Return true if there was."
   (declare (type template-parse tp))
   (multiple-value-bind (byte end)
-      (numeric-escape (tp-template tp) (tp-i tp))
+      (char-escape (tp-template tp) (tp-i tp))
     (when byte
       (push byte (tp-lit tp))
       (setf (tp-i tp) end))))
@@ -624,14 +660,8 @@ Return true if there was."
                          (#\u :case-next-upper)
                          (#\l :case-next-lower)
                          (#\E :case-end))))
-      ((char= next #\n)
-       (%tp-char tp 10))
-      ((and gnu (member next '(#\a #\f #\r #\v)))
-       (%tp-char tp (ecase next (#\a 7) (#\f 12) (#\r 13) (#\v 11))))
       ;; the test reads the escape, if there is one
-      ((and gnu (member next '(#\x #\o #\d #\c)) (%tp-numeric tp)))
-      ((and gnu (char= next #\t))
-       (%tp-char tp 9))
+      ((%tp-char-escape tp))
       (t
        (%tp-char tp (char-code next))))))
 
@@ -668,9 +698,9 @@ for a template of LEN characters, with the case escapes applied."
 (defun parse-replacement-template (template &key (utf8 t) posix)
   "Parse the replacement TEMPLATE of an s command into the bytes of a
 replacement without registers, the operations of one with registers, and
-whether it has registers.  It has `&', `\\0' to `\\9', `\\n', `\\t', escaped
-literals, and the GNU case escapes `\\L', `\\U', `\\l', `\\u' and `\\E'.
-POSIX turns off the GNU escapes."
+whether it has registers.  It has `&', `\\0' to `\\9', the control and numeric
+escapes, other escaped literals, and the case escapes `\\L', `\\U', `\\l',
+`\\u' and `\\E'.  POSIX turns off `\\0' and the case escapes."
   (declare (type string template))
   ;; Accumulates byte pieces, register indices, and case tokens.
   (declare (sb-ext:muffle-conditions sb-ext:compiler-note))

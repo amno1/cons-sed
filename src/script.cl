@@ -286,7 +286,19 @@ character of a `[:', `[.' or `[=' sub-bracket that is open, or NIL."
   (declare (type delim-scan ds))
   (vector-push-extend ch (ds-out ds)))
 
-(defun %ds-escape (sr ds delim translate-n brackets keep-escapes)
+(defun %ds-decode (sr ds)
+  "Add to DS the character of the control or numeric escape whose letter was
+just read from the script SR, and go past the escape.  Return true if there
+was one."
+  (declare (type delim-scan ds))
+  (multiple-value-bind (code end)
+      (char-escape (sr-text sr) (1- (sr-pos sr)))
+    (when code
+      ;; GNU sed hands the decoded character to the regexp as is.
+      (%ds-push ds (code-char code))
+      (setf (sr-pos sr) end))))
+
+(defun %ds-escape (sr ds delim decode keep-escapes)
   "Read what follows a backslash in the script SR, and add it to DS.  The
 other arguments are those of SR-READ-DELIMITED."
   (declare (type delim-scan ds))
@@ -297,20 +309,15 @@ other arguments are those of SR-READ-DELIMITED."
     (cond
       ((and (null bracket-state) (char= next delim))
        (%ds-push ds delim))
-      ((and translate-n (char= next #\n))
-       (%ds-push ds #\Newline))
       ((char= next #\\)
        (%ds-push ds #\\)
        (when keep-escapes
          (%ds-push ds #\\)))
-      ((and brackets (null bracket-state)
-            (member next '(#\x #\o #\d #\c))
-            (numeric-escape (sr-text sr) (1- (sr-pos sr))))
-       (multiple-value-bind (code end)
-           (numeric-escape (sr-text sr) (1- (sr-pos sr)))
-         ;; GNU sed hands the decoded character to the regexp as is.
-         (%ds-push ds (code-char code))
-         (setf (sr-pos sr) end)))
+      ;; --posix leaves escapes in a bracket expression as they are.
+      ;; The test reads the escape, if there is one.
+      ((and decode
+            (not (and bracket-state (sr-posix sr)))
+            (%ds-decode sr ds)))
       (t
        (when keep-escapes
          (%ds-push ds #\\))
@@ -349,14 +356,16 @@ DS, and follow what it does to the bracket expression."
        (%ds-push ds ch)
        (setf (ds-bracket-state ds) :in)))))
 
-(defun sr-read-delimited (sr delim &key (translate-n t) (brackets t)
+(defun sr-read-delimited (sr delim &key (decode t) (brackets t)
                                         (keep-escapes t)
                                         (what "'s' command"))
   "Read the characters of the script SR up to an unescaped DELIM, and return
 them as a string.  WHAT names the command for the error if there is no DELIM.
 With BRACKETS, which is for regexes, a DELIM inside a bracket expression does
-not end the string.  With TRANSLATE-N, `\\n' is a newline.  Without
-KEEP-ESCAPES, which is for `y///', `\\\\' becomes `\\' and `\\x' becomes `x'."
+not end the string.  With DECODE, control and numeric escapes such as `\\t' and
+`\\x41' become the character they stand for.  Without KEEP-ESCAPES, which is
+for `y///', `\\\\' becomes `\\' and another escaped character stands for
+itself."
   ;; Builds pattern/replacement strings dynamically.
   (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
   (loop with ds = (make-delim-scan)
@@ -368,7 +377,7 @@ KEEP-ESCAPES, which is for `y///', `\\\\' becomes `\\' and `\\x' becomes `x'."
              ((and (null (ds-bracket-state ds)) (char= ch delim))
               (loop-finish))
              ((char= ch #\\)
-              (%ds-escape sr ds delim translate-n brackets keep-escapes))
+              (%ds-escape sr ds delim decode keep-escapes))
              ((and brackets (ds-bracket-state ds))
               (%ds-in-bracket sr ds ch))
              ((and brackets (char= ch #\[))
@@ -589,7 +598,7 @@ QUIET-P is true if the script is run with -n."
     (when (eql delim #\Newline)
       (%sr-error sr "delimiter cannot be newline"))
     (let* ((pat (sr-read-delimited sr delim))
-           (rep (sr-read-delimited sr delim :translate-n nil :brackets nil))
+           (rep (sr-read-delimited sr delim :decode nil :brackets nil))
            (flags (%sr-read-subst-flags sr))
            (re (%sr-subst-regex sr pat flags)))
       (setf (sr-last-regex sr) re)

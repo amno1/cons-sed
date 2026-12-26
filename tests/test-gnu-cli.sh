@@ -246,6 +246,21 @@ for e in 's/a/\x41/' 's/a/\o101/' 's/a/\d066/' 's/a/\cA/' 's/a/\x4/' \
   check C sample.txt "$e"
 done
 
+# Control and numeric escapes, in s, y and addresses.
+printf 'a\at\tr\rf\fv\vz n\\b/c.d]e^f&g\034\nx\n' > ctl.txt
+for e in 's/\a/Q/g' 's/\f/Q/g' 's/\r/Q/g' 's/\t/Q/g' 's/\v/Q/g' 's/\cI/Q/g' \
+         's/[\a\f]/Q/g' 's/[\r\t\v]/Q/g' 's/[^\t\n]/Q/g' 's/[\\t]/Q/g' \
+         's/[\x61-\x66]/Q/g' 's/[\d]/Q/g' 's/[a\x5d]/Q/g' 's/[\c]]/Q/g' \
+         's/[\c\\]/Q/g' 's/g/\c\\/' 's/g/\c/' 's/[\x26]/Q/g' '/[\r]/d' \
+         'y/\t\r/TR/' 'y/a/\x41/' 'y/n/\x5c/' 'y/\//\a/' 'y/x/\n/'; do
+  check C ctl.txt "$e"
+  check C.UTF-8 ctl.txt -E "$e"
+done
+for e in 's/[\t]/Q/g' 's/[\n]/Q/g' 's/[\x41]/Q/g'; do
+  check C ctl.txt --posix "$e"
+done
+check C ctl.txt 's/d/\c\n/'
+
 # Error messages: what GNU says, and where in the script.
 for e in 'k' 's/a' 's/a/b' 's/a/b/q' 's/a/b/gg' 's/a/b/pp' 's/a/b/2 3' \
          's/a/b/0' '}' '{' '{p' 'y/abc/xy/' 'y/a/b' 'a' ':' 'r' 'w' '3,' \
