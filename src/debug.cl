@@ -32,15 +32,28 @@
   (sb-ext:octets-to-string bytes
                            :external-format '(:utf-8 :replacement #\?)))
 
+(defun debug-regex-char (ch out)
+  "Write the character CH of a regexp to the stream OUT as GNU sed shows it."
+  (declare (type character ch))
+  (case (char-code ch)
+    (7 (write-string "\\a" out))
+    (9 (write-string "\\t" out))
+    (10 (write-string "\\n" out))
+    (11 (write-string "\\v" out))
+    (12 (write-string "\\f" out))
+    (13 (write-string "\\r" out))
+    (92 (write-string "\\\\" out))
+    (47 (write-string "\\/" out))
+    (t (if (or (< (char-code ch) 32) (= (char-code ch) 127))
+           (format out "\\o~3,'0o" (char-code ch))
+           (write-char ch out)))))
+
 (defun debug-regex-text (pattern)
-  "PATTERN as GNU sed shows a regexp: backslashes doubled, slash escaped."
+  "PATTERN as GNU sed shows a regexp: backslashes doubled, slash and control
+characters escaped."
   (with-output-to-string (out)
     (loop for ch across pattern
-          do (case ch
-               (#\\ (write-string "\\\\" out))
-               (#\/ (write-string "\\/" out))
-               (#\Newline (write-string "\\n" out))
-               (t (write-char ch out))))))
+          do (debug-regex-char ch out))))
 
 (defun debug-address-text (addr)
   "ADDR the way GNU sed shows an address."

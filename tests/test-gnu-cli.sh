@@ -267,6 +267,9 @@ for e in 'a x\ty\x5cz' $'a\\\n\\ty' 'i x\cIy\qz' 'c x\x41\d066\o103'; do
 done
 check C ctl.txt --posix $'a\\\nx\\ty'
 
+# --debug shows the control characters of a regexp as escapes.
+check C ctl.txt --debug 's/\a\f\v\r\t\cA\x7f/x/'
+
 # Error messages: what GNU says, and where in the script.
 for e in 'k' 's/a' 's/a/b' 's/a/b/q' 's/a/b/gg' 's/a/b/pp' 's/a/b/2 3' \
          's/a/b/0' '}' '{' '{p' 'y/abc/xy/' 'y/a/b' 'a' ':' 'r' 'w' '3,' \
