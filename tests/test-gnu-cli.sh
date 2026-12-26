@@ -270,6 +270,10 @@ check C ctl.txt --posix $'a\\\nx\\ty'
 # --debug shows the control characters of a regexp as escapes.
 check C ctl.txt --debug 's/\a\f\v\r\t\cA\x7f/x/'
 
+# y may map other bytes to the line ending, or from it.
+check C ctl.txt 'y/\n/Z/'
+check C ctl.txt -z 'y/\x00/Z/'
+
 # Error messages: what GNU says, and where in the script.
 for e in 'k' 's/a' 's/a/b' 's/a/b/q' 's/a/b/gg' 's/a/b/pp' 's/a/b/2 3' \
          's/a/b/0' '}' '{' '{p' 'y/abc/xy/' 'y/a/b' 'a' ':' 'r' 'w' '3,' \

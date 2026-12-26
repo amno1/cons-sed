@@ -906,8 +906,13 @@ with -n.  NIL if it is not."
 address.  NIL if it is not."
   (%with-cmd (op a1 a2 neg) cmd
     (when (and (char= op #\y) (null a1) (null a2) (not neg) (not quiet-p))
-      (let ((yspec (the y-spec (sed-cmd-arg cmd))))
-        (if (or (yspec-byte-only-p yspec) (not utf8))
+      (let* ((yspec (the y-spec (sed-cmd-arg cmd)))
+             (lut (yspec-lut yspec)))
+        ;; The fast path reads many lines at once, so it must not change
+        ;; the byte that ends a line, newline or with -z NUL.
+        (if (and (or (yspec-byte-only-p yspec) (not utf8))
+                 (= (aref lut 10) 10)
+                 (= (aref lut 0) 0))
             (list nil :translit yspec)
             (%not-fast))))))
 
