@@ -1,6 +1,6 @@
 LISP ?= $(if $(wildcard $(HOME)/repos/sbcl-512/run-sbcl.sh),$(HOME)/repos/sbcl-512/run-sbcl.sh,sbcl)
 SBCL_ROOT ?= $(HOME)/repos/sbcl-512
-DYNAMIC_SPACE_SIZE ?= 256
+DYNAMIC_SPACE_SIZE ?= 1024
 COMPILE_DYNAMIC_SPACE_SIZE ?= 2048
 LISPFLAGS := --dynamic-space-size $(DYNAMIC_SPACE_SIZE) --noinform --no-userinit --non-interactive
 COMPILE_LISPFLAGS := --dynamic-space-size $(COMPILE_DYNAMIC_SPACE_SIZE) --noinform --no-userinit --non-interactive
@@ -25,8 +25,9 @@ SHRINKWRAP_LIBS ?= $(SBCL_OS_LIBS)
 DEPS := cons-sed.asd $(wildcard src/*.cl ../conslib/*.asd ../conslib/src/*.cl ../cons-re/*.asd ../cons-re/src/*.cl)
 
 # Direct save-lisp-and-die: skips UIOP restore-image wrapper and strips ASDF/UIOP hooks.
-# Compile under COMPILE_LISPFLAGS first so cold builds never hit DYNAMIC_SPACE_SIZE (256M),
-# then load compiled FASLs and dump under LISPFLAGS (preserving runtime heap size 256M).
+# Compile under COMPILE_LISPFLAGS first, as a build needs more heap than the
+# program does, then load the compiled FASLs and dump under LISPFLAGS, so that
+# the program keeps a heap of DYNAMIC_SPACE_SIZE.
 COMPILE_FLAGS := \
   --eval '(require :asdf)' \
   --eval '(let ((fasl (sb-ext:posix-getenv "SED_FASL_DIR"))) \

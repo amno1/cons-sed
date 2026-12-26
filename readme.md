@@ -54,7 +54,8 @@ and `make clean` removes built artifacts.
 
 The build needs a larger heap than the program does and sets it automatically
 (`COMPILE_DYNAMIC_SPACE_SIZE`, 2 GiB). The saved executable uses a heap of
-`DYNAMIC_SPACE_SIZE`, 256 MiB.
+`DYNAMIC_SPACE_SIZE`, 1 GiB, as the stack of the regexp matcher may take a
+quarter of it on lines of millions of characters.
 
 ## Examples
 
