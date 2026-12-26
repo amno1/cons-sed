@@ -1,0 +1,14 @@
+Quoted strings replaced, 3 sets x 3 runs: median of the best of each set.
+CPU: AMD Ryzen AI 9 365 w/ Radeon 880M.  A time includes the start of the program.
+
+MB/s (10^6 bytes), higher is better
+                    node-first  node-fixed     lsed-1t        lsed  spread%
+messages                  63.7        58.9       190.6       479.1     2.9
+no quotes                183.1       183.4       698.0       731.6     8.8
+long strings              79.8        83.1       250.4       584.3     4.4
+
+Milliseconds for one line with a quote that is never closed, lower is better
+                    node-first  node-fixed     lsed-1t        lsed  spread%
+bad, 22 copies           162.1        35.3         8.1         7.1    10.3
+bad, 24 copies           537.9        34.4         7.8         7.1    15.3
+bad, 26 copies          2009.1        34.1         7.7         7.2    21.3
