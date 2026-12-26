@@ -73,6 +73,7 @@ all: bin/lsed
 test: bin/lsed
 	$(LISP) --dynamic-space-size $(COMPILE_DYNAMIC_SPACE_SIZE) --noinform --non-interactive --load tests/test-kernels.lisp
 	$(LISP) --script tests/test-repl.lisp
+	$(LISP) --script tests/test-quoted.lisp
 	sh tests/test-gnu-cli.sh
 	bash tests/test-gnu-scripts.sh
 
