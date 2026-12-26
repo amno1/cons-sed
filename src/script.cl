@@ -676,8 +676,33 @@ QUIET-P is true if the script is run with -n."
       (make-sed-cmd :addr1 addr1 :addr2 addr2 :negated negated
                     :op #\y :arg (%build-y-spec src dst)))))
 
+(defun %text-add (sr out ch)
+  "Add the bytes of the character CH of the script SR to the text OUT."
+  (declare (type (vector (unsigned-byte 8)) out))
+  (dolist (byte (code-to-utf8-bytes (char-code ch) (sr-utf8 sr)))
+    (vector-push-extend byte out)))
+
+(defun %text-escape (sr out)
+  "Read what follows a backslash in the text of a, i or c from the script SR,
+and add its bytes to OUT.  Return false if the script ends there."
+  (declare (type (vector (unsigned-byte 8)) out))
+  (let ((next (sr-next sr)))
+    (when next
+      (multiple-value-bind (code end)
+          ;; A `\\c' that ends a line does not take the newline.
+          (unless (and (char= next #\c) (member (sr-peek sr) '(nil #\Newline)))
+            (char-escape (sr-text sr) (1- (sr-pos sr))))
+        (cond
+          (code
+           (vector-push-extend code out)
+           (setf (sr-pos sr) end))
+          (t
+           (%text-add sr out next))))
+      t)))
+
 (defun sr-read-text-arg (sr)
-  "Read text argument for a/i/c (optional leading backslash + newline, multiline via \\)."
+  "Read the text of an a, i or c command from the script SR, and return its
+bytes.  A backslash may come before the text, and before each newline in it."
   ;; Builds text buffer dynamically.
   (declare (sb-ext:muffle-conditions sb-ext:compiler-note))
   (sr-skip-hspaces sr)
@@ -688,22 +713,17 @@ QUIET-P is true if the script is run with -n."
     (incf (sr-pos sr))
     (when (eql (sr-peek sr) #\Newline)
       (incf (sr-pos sr))))
-  (let ((out (make-array 32 :element-type 'character :adjustable t :fill-pointer 0)))
-    (loop
-      (let ((ch (sr-next sr)))
-        (unless ch (return))
-        (cond
-          ((char= ch #\Newline) (return))
-          ((char= ch #\\)
-           (let ((next (sr-next sr)))
-             (cond ((null next) (return))
-                   ((char= next #\Newline) (vector-push-extend #\Newline out))
-                   (t (vector-push-extend next out)))))
-          (t (vector-push-extend ch out)))))
-    (let ((str (coerce out 'simple-string)))
-      (if (sr-utf8 sr)
-          (to-octets str)
-          (string-bytes str)))))
+  (loop with out = (make-array 32 :element-type '(unsigned-byte 8)
+                                  :adjustable t :fill-pointer 0)
+        for ch = (sr-next sr)
+        do (cond
+             ((or (null ch) (char= ch #\Newline))
+              (loop-finish))
+             ((char/= ch #\\)
+              (%text-add sr out ch))
+             ((not (%text-escape sr out))
+              (loop-finish)))
+        finally (return (coerce out '(simple-array (unsigned-byte 8) (*))))))
 
 (defun sr-read-label-arg (sr)
   (sr-skip-hspaces sr)

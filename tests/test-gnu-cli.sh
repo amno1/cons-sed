@@ -261,6 +261,12 @@ for e in 's/[\t]/Q/g' 's/[\n]/Q/g' 's/[\x41]/Q/g'; do
 done
 check C ctl.txt 's/d/\c\n/'
 
+# The same escapes in the text of a, i and c.
+for e in 'a x\ty\x5cz' $'a\\\n\\ty' 'i x\cIy\qz' 'c x\x41\d066\o103'; do
+  check C ctl.txt "$e"
+done
+check C ctl.txt --posix $'a\\\nx\\ty'
+
 # Error messages: what GNU says, and where in the script.
 for e in 'k' 's/a' 's/a/b' 's/a/b/q' 's/a/b/gg' 's/a/b/pp' 's/a/b/2 3' \
          's/a/b/0' '}' '{' '{p' 'y/abc/xy/' 'y/a/b' 'a' ':' 'r' 'w' '3,' \
